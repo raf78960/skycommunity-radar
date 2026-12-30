@@ -1,5 +1,5 @@
 import { planeShape } from "@/lib/planeShapes";
-import type { PlacePick } from "@/lib/useFlightEditing";
+import type { PlacePick, PushHint } from "@/lib/useFlightEditing";
 import { headingTo } from "@/lib/useFlightEditing";
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
@@ -92,7 +92,7 @@ interface Props {
   focusKey?: string;
   crosshair?: boolean;
   /** Flèche temporaire de sens (repoussage). */
-  pushHint?: { lat: number; lon: number; hdg: number; label?: string } | null;
+  pushHint?: PushHint | null;
   /** keep the map centred on this point (follow mode) without changing the zoom */
   followPos?: [number, number];
   /** false: follow without the 1 s pan animation (replay: the position changes many times per second) */
@@ -135,13 +135,16 @@ const svcLetter = (type: string) => (type === "GND" ? (getLang() === "en" ? "G" 
 
 /** Small box of the open services of an airport (or of a centre), placed next to it by `placeAtc`. */
 interface AtcTag {
-  icao: string; ll: L.LatLng; marker: L.Marker; w: number; centre: boolean; at?: number;
+  icao: string; ll: L.LatLng; marker: L.Marker; w: number; h: number; centre: boolean; at?: string; // place in use, by name: it stays the same place at every zoom
+
+  shown?: boolean;
+  bounds?: [number, number, number, number]; // of its airport: south, west, north, east
   zone?: Outline; // its approach zone, in px from the airport at zoom 0
   places?: { z: number; list: Place[] };
 }
 type Outline = { rings: [number, number][][]; x0: number; y0: number; x1: number; y1: number };
 /** A place for a box, in px from the airport. `cost`: the lowest is the best. */
-type Place = { x: number; y: number; small: boolean; cost: number };
+type Place = { key: string; x: number; y: number; small: boolean; cost: number };
 const SMALL = 0.8; // box of a zone too small on the screen for the normal one
 
 function outline(m: L.Map, ll: L.LatLng, rings: [number, number][][]): Outline {
@@ -166,7 +169,7 @@ const POINTS = [[0, 0], [-1, -1], [1, -1], [-1, 1], [1, 1], [0, -1], [0, 1], [-1
  *  from the outline and clear of the other open zones, or smaller, rather than across two zones; but not at any distance:
  *  each defect is worth some px further from the airport (Jersey, almost wholly shared, keeps its box in the middle). */
 function costIn(t: AtcTag, others: { o: Outline; dx: number; dy: number }[], k: number, x: number, y: number, small: boolean): number {
-  const w = (t.w * (small ? SMALL : 1)) / 2, h = small ? 7.5 : 9;
+  const w = (t.w * (small ? SMALL : 1)) / 2, h = (t.h * (small ? SMALL : 1)) / 2;
   const out = (pad: number) => POINTS.filter(([a, b]) => !within(t.zone!, (x + a * (w + pad)) / k, (y + b * (h + pad)) / k)).length;
   const alone = !others.some(({ o, dx, dy }) => POINTS.some(([a, b]) => within(o, (x + a * w) / k - dx, (y + b * h) / k - dy)));
   const tight = out(2);
@@ -182,27 +185,32 @@ function neighbours(m: L.Map, t: AtcTag, tags: AtcTag[]): { o: Outline; dx: numb
     .filter(({ o, dx, dy }) => o.x0 + dx < z.x1 && o.x1 + dx > z.x0 && o.y0 + dy < z.y1 && o.y1 + dy > z.y0);
 }
 
+const GRID = 15;
+/** Place number `n` of the box of an approach: on the airport, in the middle of the zone, then a grid over the zone,
+ *  never far from the airport. The same number is the same place at every zoom. */
+function gridPlace(o: Outline, k: number, n: number): [number, number] {
+  if (n === 0) return [0, 0];
+  if (n === 1) return [((o.x0 + o.x1) / 2) * k, ((o.y0 + o.y1) / 2) * k];
+  const at = (lo: number, hi: number, i: number) => { const a = Math.max(lo * k, -170), b = Math.min(hi * k, 170); return a + ((b - a) * i) / (GRID - 1); };
+  return [at(o.x0, o.x1, Math.floor((n - 2) / GRID)), at(o.y0, o.y1, (n - 2) % GRID)];
+}
+
 /** Places for the box of an approach, best first. They only change with the zoom: moving the map or the aircraft costs nothing. */
 function placesIn(m: L.Map, t: AtcTag, tags: AtcTag[]): Place[] {
   const z = m.getZoom();
   if (t.places?.z === z) return t.places.list;
   const k = 2 ** z, o = t.zone!, near = neighbours(m, t, tags);
-  const range = (lo: number, hi: number) => { // never far from the airport
-    const a = Math.max(lo * k, -170), b = Math.min(hi * k, 170);
-    return Array.from({ length: 15 }, (_, i) => a + ((b - a) * i) / 14);
-  };
   const cx = ((o.x0 + o.x1) / 2) * k, cy = ((o.y0 + o.y1) / 2) * k;
   const list: Place[] = [];
-  const spots = range(o.x0, o.x1).flatMap((x) => range(o.y0, o.y1).map((y) => [x, y]));
-  for (const [x, y] of [[0, 0], [cx, cy], ...spots]) {
+  for (let n = 0; n < 2 + GRID * GRID; n++) {
+    const [x, y] = gridPlace(o, k, n);
     if (!within(o, x / k, y / k)) continue;
     for (const small of [false, true]) {
       const cost = costIn(t, near, k, x, y, small);
-      if (cost < Infinity) list.push({ x, y, small, cost: cost + (cost < 1000 ? Math.hypot(x, y) : Math.hypot(x - cx, y - cy)) });
+      if (cost < Infinity) list.push({ key: `z${n}${small ? "s" : ""}`, x, y, small, cost: cost + (cost < 1000 ? Math.hypot(x, y) : Math.hypot(x - cx, y - cy)) });
     }
   }
   list.sort((a, b) => a.cost - b.cost);
-  t.at = undefined;
   t.places = { z, list };
   return list;
 }
@@ -299,9 +307,11 @@ export const flightGates = (f: FlightSummary): string[] =>
 const ROUTE_COLORS = { sid: "#34E3A0", cruise: "#4AA8F0", star: "#F45BA5" };
 interface RouteItem {
   kind: "fix" | "apt" | "proc";
+  icao?: string; // airport at the end of the route
   ll: L.LatLng;
   ends?: L.LatLng[]; // procedure: hidden when it is only a few pixels long
   prio: number;
+  calc?: boolean; // top of climb / descent: always written, the pilot looks for it
   w: number;
   at: number;
   marker: L.Marker;
@@ -494,6 +504,7 @@ export default function RadarMap(p: Props) {
   // Frequency boxes: each one goes to the first free place around its airport, off the airport itself, off the aircraft
   // (and their labels) and off the other boxes. When the airport fills the screen there is no such place: it hides.
   const labelAt = useRef<Map<string, number>>(new Map());
+  const pushAt = useRef<{ ll: L.LatLng; dx: number } | null>(null); // pushback arrow on the map
   const placeLabels = (m: L.Map): Box[] => {
     const z = m.getZoom();
     const radar = !!cb.current.radarLook;
@@ -508,6 +519,10 @@ export default function RadarMap(p: Props) {
     for (const v of cb.current.vectors ?? []) {
       const pt = v.path[0] && m.latLngToContainerPoint([v.path[0][0], v.path[0][1]]);
       if (pt) taken.push({ x: pt.x, y: pt.y + 21, w: v.label.length * 6.6, h: 12 });
+    }
+    if (pushAt.current) {
+      const q = m.latLngToContainerPoint(pushAt.current.ll);
+      taken.push({ x: q.x + pushAt.current.dx, y: q.y, w: 40, h: 40 });
     }
     planes.forEach(({ f, pt, root }, own) => {
       if (!root) return;
@@ -606,7 +621,7 @@ export default function RadarMap(p: Props) {
       if (it.ends && m.latLngToContainerPoint(it.ends[0]).distanceTo(m.latLngToContainerPoint(it.ends[1])) < 70) show = false;
       if (it.kind === "apt" && show) taken.push({ x: pt.x, y: pt.y, w: 13, h: 13 }); // the dot at the end of the route
       if (it.kind === "fix" && show) {
-        if (diamonds.some((q) => q.distanceTo(pt) < (it.prio === 6 ? 24 : 15))) show = false;
+        if (diamonds.some((q) => q.distanceTo(pt) < (it.calc ? 4 : 15))) show = false;
         else diamonds.push(pt);
       }
       root.classList.toggle("rt-off", !show);
@@ -615,19 +630,22 @@ export default function RadarMap(p: Props) {
     for (const q of diamonds) taken.push({ x: q.x, y: q.y, w: 12, h: 12 }); // all the diamonds first: no name covers one
     for (const { it, root, label, pt } of visible) {
       let named = false;
+      // the box of its open frequencies already gives the code of this airport
+      if (it.icao && atcTags.current.some((t) => t.icao === it.icao)) { root.classList.add("rt-bare"); continue; }
       const { w } = it, h = it.kind === "apt" ? 15 : 13, gap = it.kind === "proc" ? 14 : 8;
       const spots: Pos[] = [[0, -gap - h / 2], [0, gap + h / 2], [gap + w / 2, 0], [-gap - w / 2, 0], [gap + w / 2, -11], [-gap - w / 2, -11], [gap + w / 2, 11], [-gap - w / 2, 11],
         [gap + w / 2, -24], [-gap - w / 2, -24], [gap + w / 2, 24], [-gap - w / 2, 24], [0, -gap - 20], [0, gap + 20]];
       // an aircraft parked at the airport takes the place around it: the code goes further out
-      if (it.kind === "apt") for (const d of [30, 44, 60]) spots.push([0, d], [0, -d], [d + w / 2, 0], [-d - w / 2, 0], [d + w / 2, d], [-d - w / 2, d], [d + w / 2, -d], [-d - w / 2, -d]);
+      const must = it.kind === "apt" || it.calc; // the aircraft over the point (TOD just passed) must not hide its name
+      if (must) for (const d of [30, 44, 60]) spots.push([0, d], [0, -d], [d + w / 2, 0], [-d - w / 2, 0], [d + w / 2, d], [-d - w / 2, d], [d + w / 2, -d], [-d - w / 2, -d]);
       const order = it.at < 8 ? [it.at, ...spots.keys()] : [...spots.keys()]; // a far place is only kept while nothing nearer is free
       // the airport code is above the line: with no free spot it may cross the line, never another name
-      for (const [n, i] of (it.kind === "apt" ? [...order, ...spots.keys()] : order).entries()) {
+      for (const [n, i] of (must ? [...order, ...spots.keys()] : order).entries()) {
         const box = { x: pt.x + spots[i][0], y: pt.y + spots[i][1], w: w + 4, h: h + 2 };
         if (taken.some((o) => overlap(box, o) > 0) || (n < order.length && line.some(([a, b]) => crosses(a, b, box, 2.5)))) continue;
         // a name nearer to another diamond than to its own would be read as the name of that one
         const own = away(box, pt);
-        if (it.kind === "fix" && diamonds.some((q) => q !== pt && away(box, q) < own + 3)) continue;
+        if (it.kind === "fix" && !(it.calc && n >= order.length) && diamonds.some((q) => q !== pt && away(box, q) < own + 3)) continue;
         named = true;
         it.at = i;
         taken.push(box);
@@ -640,9 +658,39 @@ export default function RadarMap(p: Props) {
   const atcTags = useRef<AtcTag[]>([]);
   const zones = useRef<{ layer: L.GeoJSON | L.Circle; fill: number }[]>([]);
   const zonesNear = useRef<boolean | null>(null);
+  const placedOnce = useRef(false); // false: boxes or names just created, to be placed even during a zoom
+  const homeOf = (m: L.Map, t: AtcTag): Box => {
+    const [s, w, n, e] = t.bounds!;
+    const a = m.latLngToContainerPoint([n, w]), b = m.latLngToContainerPoint([s, e]);
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, w: Math.max(8, b.x - a.x), h: Math.max(8, b.y - a.y) };
+  };
+  const beside = (t: AtcTag, home: Box, gap: number, dx: number, dy: number): Box =>
+    ({ x: home.x + dx * (home.w / 2 + t.w / 2 + gap), y: home.y + dy * (home.h / 2 + t.h / 2 + gap), w: t.w, h: t.h });
+  /** While the map zooms every box keeps its place beside its airport and only follows it: choosing the best place again
+   *  at each image made the codes blink and jump from side to side. They are placed again once the zoom is over. */
+  const followZoom = (m: L.Map) => {
+    for (const t of atcTags.current) {
+      const tag = t.marker.getElement()?.firstElementChild as HTMLElement | null;
+      if (!tag) continue;
+      tag.classList.toggle("atc-tag-off", !t.shown);
+      tag.style.setProperty("--s", /^z\d+s$/.test(t.at ?? "") ? String(SMALL) : "1");
+      if (!t.at || t.centre) continue;
+      const pt = m.latLngToContainerPoint(t.ll);
+      let x = 0, y = 0;
+      if (t.at[0] === "z" && t.zone) [x, y] = gridPlace(t.zone, 2 ** m.getZoom(), parseInt(t.at.slice(1), 10));
+      else if (t.at[0] === "a" && t.bounds) {
+        const [gap, dx, dy] = t.at.slice(1).split("/").map(Number), b = beside(t, homeOf(m, t), gap, dx, dy);
+        [x, y] = [b.x - pt.x, b.y - pt.y];
+      } else continue;
+      tag.style.setProperty("--dx", `${Math.round(x)}px`);
+      tag.style.setProperty("--dy", `${Math.round(y)}px`);
+    }
+  };
   const placeAtc = () => {
     const m = map.current;
     if (!m) return;
+    if (zooming.current && placedOnce.current) return followZoom(m);
+    placedOnce.current = true;
     const z = m.getZoom();
     const near = z >= 11;
     if (zonesNear.current !== near) {
@@ -659,8 +707,8 @@ export default function RadarMap(p: Props) {
       const g = cb.current.grounds?.find((q) => q.icao === t.icao);
       let [s, w, n, e] = [t.ll.lat - 0.018, t.ll.lng - 0.027, t.ll.lat + 0.018, t.ll.lng + 0.027];
       for (const l of g?.lines ?? []) for (const [la, lo] of l.path) { s = Math.min(s, la); n = Math.max(n, la); w = Math.min(w, lo); e = Math.max(e, lo); }
-      const a = m.latLngToContainerPoint([n, w]), b = m.latLngToContainerPoint([s, e]);
-      const box = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, w: Math.max(8, b.x - a.x), h: Math.max(8, b.y - a.y) };
+      t.bounds = [s, w, n, e];
+      const box = homeOf(m, t);
       airports.set(t, box);
       if (!t.zone || z >= 9) taken.push(box); // further away the airport is only a dot: its box may cover it
     }
@@ -668,35 +716,38 @@ export default function RadarMap(p: Props) {
       const pt = m.latLngToContainerPoint(t.ll);
       const home = airports.get(t) ?? { x: pt.x, y: pt.y, w: 0, h: 0 };
       const onScreen = home.x + home.w / 2 > 0 && home.y + home.h / 2 > 0 && home.x - home.w / 2 < size.x && home.y - home.h / 2 < size.y;
-      let best: { box: Box & { small?: boolean }; i: number; bad: number } | null = null;
-      const spots: (Box & { small?: boolean })[] = t.centre ? [{ x: pt.x, y: pt.y, w: t.w, h: 18 }] : [];
-      const out = spots.map(() => 0);
+      type Spot = Box & { key: string; small?: boolean; cost: number };
+      const spots: Spot[] = t.centre ? [{ key: "c", x: pt.x, y: pt.y, w: t.w, h: t.h, cost: 0 }] : [];
       const near = t.zone && onScreen ? neighbours(m, t, atcTags.current) : [];
       // next to the airport; an approach seen from far away only looks inside its own zone
       if (!t.zone || z >= 9) for (const gap of z < 6 ? [5, 16] : [5, 24, 46]) for (const [dx, dy] of AROUND) {
-        const s = { x: home.x + dx * (home.w / 2 + t.w / 2 + gap), y: home.y + dy * (home.h / 2 + 9 + gap), w: t.w, h: 18 };
-        spots.push(s);
-        out.push(t.zone && onScreen ? costIn(t, near, 2 ** z, s.x - pt.x, s.y - pt.y, false) + Math.hypot(s.x - pt.x, s.y - pt.y) : 0);
+        const b = beside(t, home, gap, dx, dy);
+        const cost = t.zone && onScreen ? Math.min(5000, costIn(t, near, 2 ** z, b.x - pt.x, b.y - pt.y, false)) + Math.hypot(b.x - pt.x, b.y - pt.y) : spots.length;
+        spots.push({ ...b, key: `a${gap}/${dx}/${dy}`, cost });
       }
       if (t.zone && onScreen) for (const q of placesIn(m, t, atcTags.current)) {
-        spots.push({ x: pt.x + q.x, y: pt.y + q.y, w: t.w * (q.small ? SMALL : 1), h: q.small ? 15 : 18, small: q.small });
-        out.push(q.cost);
+        spots.push({ key: q.key, x: pt.x + q.x, y: pt.y + q.y, w: t.w * (q.small ? SMALL : 1), h: t.h * (q.small ? SMALL : 1), small: q.small, cost: q.cost });
       }
-      // the place already used is tried first, so that a box does not jump around while the aircraft move
-      const cost = (i: number) => out[i] - (t.zone && i === t.at ? 25 : 0);
-      const order = spots.map((_, i) => i).sort((a, b) => (out[a] === out[b] ? 0 : cost(a) - cost(b)) || Number(b === t.at) - Number(a === t.at) || a - b);
-      for (const i of onScreen ? order : []) {
-        const box = spots[i];
-        if (box.x - box.w / 2 < 2 || box.y < 11 || box.x + box.w / 2 > size.x - 2 || box.y > size.y - 11) continue;
-        const bad = taken.reduce((n, o) => n + overlap(box, o), 0);
-        if (!best || bad < best.bad) best = { box, i, bad };
-        if (bad === 0) break;
+      const fits = (b: Box) => b.x - b.w / 2 >= 2 && b.y - b.h / 2 >= 2 && b.x + b.w / 2 <= size.x - 2 && b.y + b.h / 2 <= size.y - 2;
+      const bad = (b: Box) => taken.reduce((n, o) => n + overlap(b, o), 0);
+      spots.sort((a, b) => a.cost - b.cost);
+      // the place in use is kept as long as nothing covers it and it is not much worse than the best one: the box does
+      // not jump from one side to the other while the map zooms or the aircraft move
+      const kept = onScreen ? spots.find((b) => b.key === t.at && fits(b) && bad(b) === 0 && b.cost < spots[0].cost + 90) : undefined;
+      let best: { box: Spot; bad: number } | null = kept ? { box: kept, bad: 0 } : null;
+      if (!kept) for (const box of onScreen ? spots : []) {
+        if (!fits(box)) continue;
+        const n = bad(box);
+        if (!best || n < best.bad) best = { box, bad: n };
+        if (n === 0) break;
       }
       const tag = t.marker.getElement()?.firstElementChild as HTMLElement | null;
       if (!tag) continue;
-      const free = best && best.bad === 0 ? best : null;
+      // no free place: the least covered one, rather than a box that comes and goes. Close to the ground it hides.
+      const free = best && (best.bad === 0 || z < 12) ? best : null;
+      t.shown = !!free;
       tag.classList.toggle("atc-tag-off", !free);
-      t.at = free?.i;
+      if (free) t.at = free.box.key;
       if (!free) continue;
       taken.push(free.box);
       tag.style.setProperty("--s", free.box.small ? String(SMALL) : "1");
@@ -706,6 +757,8 @@ export default function RadarMap(p: Props) {
   };
   const placeAtcRef = useRef(placeAtc);
   placeAtcRef.current = placeAtc;
+  const followZoomRef = useRef(followZoom);
+  followZoomRef.current = followZoom;
   // Everything is drawn on ONE canvas, in the order it was added: an airport loaded (or shown again on zoom) after
   // the taxi route was painted OVER it, hiding the green. The route, hold, line-up and taxi are put back on top.
   const raiseOverlays = () => {
@@ -812,14 +865,33 @@ export default function RadarMap(p: Props) {
     // a pinch sends dozens of zooms per second: the ground plan is refreshed once per image, the page once it settles
     let frame = 0;
     let viewTimer = 0;
+    // Safari keeps a picture of each marker and, after a zoom, sometimes stopped showing them until the map moved: aircraft
+    // and airport codes were gone while the zones stayed. Taking them out and back makes it draw them again (nothing blinks:
+    // both happen before the next image).
+    let redrawTimer = 0;
+    const redrawMarkers = () => {
+      if (map.current !== m || zooming.current) return;
+      const pane = m.getPanes().markerPane;
+      pane.style.display = "none";
+      void pane.offsetHeight;
+      pane.style.display = "";
+    };
+    if (L.Browser.webkit && !L.Browser.chrome) {
+      m.on("zoomend", () => {
+        window.clearTimeout(redrawTimer);
+        redrawTimer = window.setTimeout(() => {
+          redrawMarkers();
+          redrawTimer = window.setTimeout(redrawMarkers, 700);
+        }, 60);
+      });
+    }
     m.on("zoomend moveend", () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(syncGraph);
       window.clearTimeout(viewTimer);
       viewTimer = window.setTimeout(emitView, 120);
     });
-    // names keep their place beside the line while the map is zooming too, not only once it has settled
-    m.on("zoom", () => { if (routeItems.current.length) placeAtcRef.current(); });
+    m.on("zoom", () => { if (zooming.current) followZoomRef.current(m); });
     m.on("dragstart", () => cb.current.onUserPan?.());
     m.on("click", (e: L.LeafletMouseEvent) => {
       const pl = cb.current.place;
@@ -890,6 +962,7 @@ export default function RadarMap(p: Props) {
       ro.disconnect();
       cancelAnimationFrame(frame);
       zoomer.remove();
+      window.clearTimeout(redrawTimer);
       window.clearTimeout(viewTimer);
       // detach the WebGL layer first: removing the map with it attached lets a pending frame read a null map
       try {
@@ -1123,10 +1196,11 @@ export default function RadarMap(p: Props) {
         .map((x) => `<i style="--c:${ATC_CELL[x.type] ?? "#52637A"}" data-testid="atc-service-${esc(icao)}-${esc(x.type)}">${esc(svcLetter(x.type))}</i>`)
         .join("");
       const tip = list.map((x) => `${SVC_LABEL[x.type] ?? x.type} ${x.frequency}`).join(" · ");
+      const fl = list.find((x) => x.type === "APP")?.ceiling_fl; // highest level of the approach, under its name
       const marker = L.marker([x0.lat, x0.lon], {
         icon: L.divIcon({
           className: "atc-pos",
-          html: `<div class="atc-tag atc-tag-off" title="${esc(tip)}" data-testid="atc-position-${esc(icao)}">${esc(icao)}<span>${cells}</span></div>`,
+          html: `<div class="atc-tag atc-tag-off${fl ? " atc-tag-fl" : ""}" title="${esc(tip)}" data-testid="atc-position-${esc(icao)}">${esc(icao)}<span>${cells}</span>${fl ? `<em data-testid="atc-ceiling-${esc(icao)}">FL ${esc(fl)}</em>` : ""}</div>`,
           iconSize: [0, 0],
         }),
         interactive: false,
@@ -1141,14 +1215,19 @@ export default function RadarMap(p: Props) {
           return [ll.lng + (Math.sin(a) * d) / Math.cos((ll.lat * Math.PI) / 180), ll.lat + Math.cos(a) * d];
         })];
       const zone = rings ? outline(m, ll, rings) : undefined;
-      tags.push({ icao, zone, ll, marker, w, centre: svcs.every((x) => x.type === "CTR" || x.type === "FSS") });
+      tags.push({ icao, zone, ll, marker, w, h: fl ? 31 : 18, centre: svcs.every((x) => x.type === "CTR" || x.type === "FSS") });
+    }
+    for (const t of tags) { // redrawn (more zones loaded): each one stays where it was
+      const q = atcTags.current.find((x) => x.icao === t.icao);
+      if (q) [t.at, t.shown, t.bounds] = [q.at, q.shown, q.bounds];
+      else placedOnce.current = false;
     }
     atcTags.current = tags.sort((a, b) => Number(a.centre) - Number(b.centre) || (room(a) === room(b) ? 0 : room(a) - room(b))); // the smallest zones choose first
     // one shared canvas: the zones stay under the airports, runways and routes
     for (const grp of [at, as]) grp.eachLayer((l) => (l as L.Path).bringToBack?.());
     placeAtcRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sig(p.firs?.map((f) => f.properties.id)), sig(p.tracons?.map((f) => f.properties.id)), sig(p.atc?.map((x) => [x.callsign, x.frequency, x.lat, x.lon, x.fir_id, x.tracon_id]))]);
+  }, [sig(p.firs?.map((f) => f.properties.id)), sig(p.tracons?.map((f) => f.properties.id)), sig(p.atc?.map((x) => [x.callsign, x.frequency, x.lat, x.lon, x.fir_id, x.tracon_id, x.ceiling_fl]))]);
 
   // selected route: thick line, solid where flown and dashed where still to fly, in the colour of its part (SID, cruise, STAR)
   useEffect(() => {
@@ -1205,12 +1284,12 @@ export default function RadarMap(p: Props) {
       const flown = p.flownIndex ?? -1;
       route.forEach((w, i) => {
         const ll = L.latLng(w.lat, w.lon);
-        if (i === 0 || i === last) return add({ kind: "apt", ll, prio: 0 }, `<svg width="12" height="12" viewBox="-6 -6 12 12"><circle r="4"/></svg><b data-testid="route-airport-${esc(w.ident)}">${esc(w.ident)}</b>`, w.ident.length * 1.2);
+        if (i === 0 || i === last) return add({ kind: "apt", ll, prio: 0, icao: w.ident }, `<svg width="12" height="12" viewBox="-6 -6 12 12"><circle r="4"/></svg><b data-testid="route-airport-${esc(w.ident)}">${esc(w.ident)}</b>`, w.ident.length * 1.2);
         if (w.kind === "rwy" || w.kind === "ppos" || w.kind === "apt") return; // construction points of the line, not real fixes
         const color = i <= parts.sidEnd && parts.sid ? ROUTE_COLORS.sid : i >= parts.starStart && parts.star ? ROUTE_COLORS.star : ROUTE_COLORS.cruise;
-        const calc = w.kind === "ltlg"; // top of climb / descent: computed, less important than a real fix
-        const prio = i === flown + 1 && flown >= 0 ? 1 : (i === parts.sidEnd && parts.sid) || (i === parts.starStart && parts.star) ? 3 : calc ? 6 : i <= flown ? 5 : 4;
-        add({ kind: "fix", ll, prio },
+        const calc = w.kind === "ltlg" || w.ident === "TOC" || w.ident === "TOD"; // top of climb / descent: stays written before, on and after the aircraft
+        const prio = calc ? 0.5 : i === flown + 1 && flown >= 0 ? 1 : (i === parts.sidEnd && parts.sid) || (i === parts.starStart && parts.star) ? 3 : i <= flown ? 5 : 4;
+        add({ kind: "fix", ll, prio, calc },
           `<svg width="12" height="12" viewBox="-6 -6 12 12" style="--rc:${color}"><path d="M0 -4.6L4.6 0L0 4.6L-4.6 0Z"/></svg><b class="${i <= flown ? "rt-past" : ""}${calc ? " rt-calc" : ""}">${esc(w.ident)}</b>`, w.ident.length);
       });
       for (const [name, from, to, color] of [[parts.sid, 0, parts.sidEnd, ROUTE_COLORS.sid], [parts.star, parts.starStart, last, ROUTE_COLORS.star]] as const) {
@@ -1226,6 +1305,7 @@ export default function RadarMap(p: Props) {
           `<b style="color:${color}" data-testid="route-proc-${esc(name)}">${esc(name)}<svg width="14" height="14" viewBox="-7 -7 14 14" style="transform:rotate(${bearing([a.lat, a.lon], [b.lat, b.lon]).toFixed(0)}deg)"><path d="M0 6V-5M-3.5 -1.5L0 -5.5L3.5 -1.5"/></svg></b>`, name.length * 1.12 + 2.6);
       }
       routeItems.current.sort((a, b) => a.prio - b.prio);
+      placedOnce.current = false;
     }
     placeAtcRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1322,6 +1402,21 @@ export default function RadarMap(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pl == null, sig(pl?.path), pl?.resume?.label, pl?.resume?.lat, pl?.resume?.lon, pl?.resume && pl.from[0], pl?.resume && pl.from[1]]);
 
+  // place proposed by the controller, not done yet: seen by the pilot and the controller, tied to the aircraft
+  const moves = (p.flights ?? []).filter((f) => f.atc_move?.pending).map((f) => ({ cs: f.callsign, from: [f.position.lat, f.position.lon] as [number, number], to: f.atc_move!.pending! }));
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !moves.length) return;
+    const g = L.layerGroup().addTo(m);
+    for (const x of moves) {
+      L.polyline([x.from, [x.to.lat, x.to.lon]], { color: "#FBBF24", weight: 2, dashArray: "4 7", interactive: false }).addTo(g);
+      L.marker([x.to.lat, x.to.lon], { interactive: false, keyboard: false, zIndexOffset: 900, icon: L.divIcon({ className: "move-ghost", iconSize: [34, 34],
+        html: `<svg width="34" height="34" viewBox="0 0 64 64" style="transform:rotate(${x.to.heading}deg)"><path d="${planeShape(null).d}" fill="#FBBF24" fill-opacity=".35" stroke="#FBBF24" stroke-width="3.5"/></svg><span>${esc(x.cs)} · ${esc(tr("Position proposée"))}</span>` }) }).addTo(g);
+    }
+    return () => { g.remove(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(moves)]);
+
   useEffect(() => {
     const tx = layers.current.taxi;
     if (!tx) return;
@@ -1340,25 +1435,45 @@ export default function RadarMap(p: Props) {
     if (!g || !map.current) return;
     const h = p.pushHint;
     if (!h) return;
+    // drawn, not an emoji: the same on every phone. Path from the stand (dotted), then the arrow the nose will point to.
+    const parts: L.Layer[] = [];
+    if (h.from) parts.push(L.polyline([h.from, [h.lat, h.lon]], { color: "#FBBF24", weight: 3, opacity: 0.9, dashArray: "2 7", interactive: false }).addTo(g));
     const mk = L.marker([h.lat, h.lon], {
       interactive: false,
+      zIndexOffset: 6000, // above the aircraft and the number of its stand
       icon: L.divIcon({
         className: "push-arrow",
-        html: `<div style="transform:rotate(${h.hdg}deg);font-size:28px;line-height:1;filter:drop-shadow(0 0 3px #000)" title="${esc(h.label || "Repoussage")}">⬆</div>`,
-        iconSize: [28, 28],
-        iconAnchor: [-24, 14], // 24 px à droite du symbole de l'avion, quel que soit le zoom
+        html: `<svg width="40" height="40" viewBox="0 0 40 40" style="display:block;overflow:visible;transform:rotate(${h.hdg}deg)" role="img" aria-label="${esc(h.label || "Repoussage")}">
+          <path d="M20 3 L31 17 H24 V36 H16 V17 H9 Z" fill="#FBBF24" stroke="#0B1420" stroke-width="2.5" stroke-linejoin="round"/></svg>`,
+        iconSize: [40, 40],
+        iconAnchor: h.from ? [20, 20] : [-20, 20], // on its stopping point, or beside the aircraft
       }),
     }).addTo(g);
+    parts.push(mk);
     // shown with the names of the taxiways only: from further away it would cover the whole field
     const m = map.current;
-    const seen = () => mk.setOpacity((m?.getZoom() ?? 16) >= TWY_LABEL_ZOOM ? 1 : 0);
+    const seen = () => {
+      const on = (m?.getZoom() ?? 16) >= TWY_LABEL_ZOOM ? 1 : 0;
+      if (h.from && m) {
+        // on the stopping point, but never on the aircraft: seen from further away it moves along its path, out of it
+        const a = m.latLngToContainerPoint(h.from), b = m.latLngToContainerPoint([h.lat, h.lon]), d = a.distanceTo(b);
+        const k = d < 1 ? 1 : Math.max(1, 58 / d);
+        const to = m.containerPointToLatLng([a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k]);
+        mk.setLatLng(to);
+        (parts[0] as L.Polyline).setLatLngs([h.from, to]);
+      }
+      pushAt.current = on ? { ll: mk.getLatLng(), dx: h.from ? 0 : 40 } : null;
+      parts.forEach((x) => (x instanceof L.Marker ? x.setOpacity(on) : (x as L.Polyline).setStyle({ opacity: on * 0.9 })));
+    };
     seen();
     m?.on("zoom zoomend", seen);
+    placeAtcRef.current(); // the names of the aircraft leave it its place
     return () => {
+      pushAt.current = null;
       m?.off("zoom zoomend", seen);
-      try { g.removeLayer(mk); } catch { /* */ }
+      parts.forEach((x) => { try { g.removeLayer(x); } catch { /* */ } });
     };
-  }, [p.pushHint?.lat, p.pushHint?.lon, p.pushHint?.hdg, p.pushHint?.label]);
+  }, [p.pushHint?.lat, p.pushHint?.lon, p.pushHint?.hdg, p.pushHint?.label, p.pushHint?.from?.[0], p.pushHint?.from?.[1]]);
 
 
   // replay: recorded track, above the taxiways and runways, under the aircraft. The whole track is drawn once; only the

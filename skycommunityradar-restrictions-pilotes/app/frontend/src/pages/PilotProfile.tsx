@@ -13,7 +13,7 @@ import { errMsg } from "@/lib/hooks";
 import { fmtDateTime } from "@/lib/phases";
 import type { AtcLevel, HistoryEntry, PublicProfile, User } from "@/lib/types";
 import { PhaseBadge } from "@/components/Badges";
-import { ReplayLink, canReplay } from "@/lib/replay";
+import { ReplayLink } from "@/lib/replay";
 
 import { cn } from "@/lib/utils";
 import { locale, tr } from "@/lib/i18n";
@@ -64,7 +64,7 @@ export function ProfileCard({ p }: { p: PublicProfile }) {
   return (
     <div className="space-y-4">
       <div className="overflow-hidden rounded-xl border border-border bg-card">
-        <div className={p.style?.banner ? "h-24 sm:h-28" : "h-16 opacity-80"} style={bannerStyle(p.style)} data-testid="profile-banner" data-banner={p.style?.banner} />
+        <div className={p.style?.banner ? "h-28 sm:h-40" : "h-16 opacity-80"} style={bannerStyle(p.style)} data-testid="profile-banner" data-banner={p.style?.banner} />
         <div className="flex flex-col gap-x-5 gap-y-3 px-5 pb-5 sm:flex-row">
           <Avatar url={p.avatar_url} name={p.display_name} className="relative -mt-10 h-24 w-24 text-3xl ring-4 ring-[color:var(--card)]" look={p.style} thick={4} testId="profile-avatar" />
           <div className="min-w-0 flex-1 sm:pt-3">
@@ -132,7 +132,7 @@ export function usePublicProfile(id: string | undefined) {
   return useQuery<PublicProfile>({ queryKey: ["profile", id], queryFn: () => apiGet<PublicProfile>(`/users/${id}/profile`), enabled: !!id });
 }
 
-/** Flights of the member with their replay: the member himself, the responsables and the administrators. */
+/** Flights of the member with their replay. */
 function MemberFlights({ id }: { id: string }) {
   const q = useQuery<HistoryEntry[]>({ queryKey: ["member-flights", id], queryFn: () => apiGet<HistoryEntry[]>(`/users/${id}/flights`) });
   if (q.isError) return <p className="text-sm text-red-300">{errMsg(q.error)}</p>;
@@ -149,7 +149,7 @@ function MemberFlights({ id }: { id: string }) {
               <span className="font-mono">{f.departure} → {f.arrival}</span>
               <PhaseBadge phase={f.phase} />
               <span className="ml-auto font-mono text-xs text-muted-foreground">{fmtDateTime(f.departed_at ?? f.created_at)}</span>
-              <ReplayLink flightId={f.id} label />
+              {f.phase !== "preparation" && <ReplayLink flightId={f.id} label />}
             </li>
           ))}
         </ul>
@@ -168,7 +168,7 @@ function View({ user }: { user: User }) {
       {q.isLoading && <p className="text-muted-foreground">{tr("Chargement…")}</p>}
       {q.isError && <p className="text-red-300">{errMsg(q.error)}</p>}
       {q.data && <ProfileCard p={q.data} />}
-      {q.data && id && canReplay(user, id) && <MemberFlights id={id} />}
+      {q.data && id && <MemberFlights id={id} />}
       {q.data?.can_delete && (
         <div className="flex justify-end">
           <DeleteButton

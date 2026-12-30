@@ -246,16 +246,26 @@ class FlightSummary(BaseModel):
     vector: dict | None = None  # radar vector in progress (engine.vector_info)
     ground_kt: int = 0  # ground speed in flight, 0 on the ground
     pilot_fixed: dict | None = None  # for the responsible controller only: last move made by the pilot {at, nm}
-    atc_move: dict | None = None  # aircraft moved by its controller: {id, at, by, answer: None | ok | wrong, mine (seen by the pilot), ask (still to answer)}
+    atc_move: dict | None = None  # aircraft moved by its controller: {id, at, by, answer: None | ok | wrong | refused, pending: place proposed, not done yet, mine (seen by the pilot), ask (still to answer)}
+    handoff: dict | None = None  # for the controller in charge: limit reached on the radar {to, frequency, auto_at} (lib/transfer)
+    ceiling_ask: dict | None = None  # controllers concerned: the pilot was asked if under the ceiling {to, fl, above, mine}
+    call: dict | None = None  # controller in charge: their call to the pilot {id, at, seen, silent, ack} (lib/pilot_notice)
+    transferred: dict | None = None  # for the pilot and the new controller, during one minute: {id, from, to, frequency, mine}
 
 
 class FlightDetail(FlightSummary):
+    transfer_to: list[dict] = []  # controller in charge, in flight: who may take it next {callsign, type, frequency}; callsign None = UNICOM
+    direct_max: int | None = None  # controller: last point a direct may go to, the TOD is never skipped (None: no limit)
+    can_call: bool = False
+    pilot_notices: list[dict] = []  # controller in charge: instructions given and answered or not {id, code, args, ack}
+    ceiling_join: list[dict] = []  # pilot: approaches they may join by saying they are under the ceiling {to, frequency, fl}
+    can_take_back: bool = False  # released by mistake a moment ago
     company: dict | None = None  # flight made for a company: name, colour, aircraft
     route: list[Waypoint]
     route_string: str | None
     full_route: str | None = None  # « LSGG/04 SID ... STAR LFPG/27R »
     can_delete: bool = False  # administrator / creator
-    abandon_at: datetime | None = None  # landed and not moving: cancelled at that time (pilot only, in the last 15 minutes)
+    abandon_at: datetime | None = None  # not moving, landed or still at its departure: cancelled at that time (pilot only, in the last 15 minutes)
     can_stop_taxi: bool = False  # « Stop / Reprendre » while taxiing (ATC if controlled, pilot otherwise)
     can_edit_dep_rwy: bool = False  # the controller may correct the runway (route re-planned)
     can_edit_arr_rwy: bool = False
@@ -271,6 +281,7 @@ class FlightDetail(FlightSummary):
     step_next: str | None = None
     pilot_moves_left: int | None = None   # pilote propriétaire seulement : déplacements restants (fenêtre glissante)
     pilot_moves_wait_min: int = 0         # minutes avant le prochain déplacement si la limite est atteinte
+    skipped: bool = False  # at the stand of arrival after less than half of the planned time: will not count (lib/hours)
     controller_name: str | None = None
     controller_callsign: str | None = None
     is_controller: bool = False
@@ -281,6 +292,9 @@ class FlightDetail(FlightSummary):
     pushback_to: dict | None = None
     push_plan: dict | None = None  # pushback given by the controller, started by the pilot
     can_give_push: bool = False
+    runway_plan: dict | None = None  # line-up / take-off chosen by the controller, started by the pilot
+    can_give_runway: bool = False
+    can_backtrack: bool = False
     can_nudge: bool = False
     pilot_fix: dict | None = None  # controlled pilot: limits of their own moves (engine.pilot_fix_info)
     can_control: bool
@@ -313,7 +327,6 @@ class FlightDetail(FlightSummary):
     dep_rwy: str | None = None
     arr_rwy: str | None = None
     has_pdf: bool = False
-    can_replay: bool = False  # replay: the pilot of the flight, the responsables and the administrators
 
 
 class FlightsResponse(BaseModel):
@@ -351,6 +364,7 @@ class ActionIn(BaseModel):
     version: int
     pushback_dir: Literal["N", "NE", "E", "SE", "S", "SW", "W", "NW"] | None = None
     pushback_to: LatLon | None = None  # where the tug leaves the aircraft (clicked on the map)
+    backtrack: bool = False  # take-off chosen by the pilot (no controller): backtrack the runway first
     circuit: Literal["left", "right"] | None = None  # go-around: left- or right-hand circuit (None = side of the runway)
     # take-off interrupted: points clicked from the exit taxiway on, then the new holding point or the stand
     taxi_points: list[LatLonPoint] = Field(default_factory=list, max_length=30)
@@ -364,6 +378,12 @@ class PushPlanIn(BaseModel):
     version: int
     pushback_dir: Literal["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
     pushback_to: LatLon
+
+
+class RunwayPlanIn(BaseModel):
+    version: int
+    backtrack: bool = False  # backtrack the runway to its end first
+    takeoff: bool = False  # then take off, instead of holding on the runway
 
 
 class ControlIn(BaseModel):
@@ -403,6 +423,12 @@ class GatesIn(BaseModel):
 class PositionAnswerIn(BaseModel):
     id: str = Field(max_length=40)  # the move being answered: a newer one is never confirmed by mistake
     ok: bool
+
+
+class PositionForceIn(BaseModel):
+    id: str = Field(max_length=40)
+    version: int
+    cancel: bool = False  # True = the controller takes the proposal back
 
 
 class TaxiStopIn(BaseModel):
@@ -545,6 +571,7 @@ class Strip(BaseModel):
     updated_at: datetime | None
     can_edit: bool = False
     controller_callsign: str | None = None
+    side: Literal["dep", "arr", "transit"] | None = None  # for the filter asked (airport or my sector); None = not concerned
 
 
 FREQ_PATTERN = r"^1(1[89]|2\d|3[0-6])\.\d{2,3}$"
@@ -586,6 +613,7 @@ class Preopening(BaseModel):
     start_at: datetime
     created_at: datetime
     status: Literal["prevue", "ouverte", "annulee", "expiree"]
+    auto_error: str | None = None  # why it could not open by itself at its time (tried again)
     cancel_request_at: datetime | None = None  # the controller asked the Responsable ATC to cancel it
     cancel_reason: str | None = None
     can_cancel: bool = False  # direct cancellation (Responsable ATC, administrators)
@@ -599,7 +627,7 @@ class FrequencyInfo(BaseModel):
     icao: str
     position: str
     frequency: str | None
-    source: Literal["ourairports", "communaute"] | None
+    source: Literal["admin", "ourairports", "communaute"] | None
     name: str | None = None
     open_positions: list[str] = []
     missing_before: list[str] = []  # positions that must be open first (APP -> TWR -> GND)
@@ -634,6 +662,7 @@ class AtcPosition(BaseModel):
     radius_nm: float
     fir_id: str | None
     tracon_id: str | None
+    ceiling_fl: int | None = None  # approach only: highest level it controls (lib/ceilings)
     opened_at: datetime
     last_seen: datetime
     locked: bool = False  # voice channel closed to newcomers (lib/frequency_lock)
@@ -777,6 +806,13 @@ class PlanningIn(BaseModel):
 
 class PlanningChangeIn(PlanningIn):
     reason: str | None = Field(default=None, max_length=200)
+
+
+class WeekDeadlineIn(BaseModel):
+    """Deadline of the weekly announcements (Paris time); without a day, back to the usual Sunday."""
+    monday: str = Field(pattern=DATE)
+    day: str | None = Field(default=None, pattern=DATE)
+    time: str | None = Field(default=None, pattern=HHMM)
 
 
 class PlanningDecisionIn(BaseModel):

@@ -86,6 +86,7 @@ export interface Absence {
 }
 
 export interface Preopening {
+  auto_error?: string | null; // why it could not open by itself at its time (tried again)
   id: string;
   user_id: string;
   controller: string;
@@ -245,9 +246,24 @@ export interface ActionInfo {
   for_pilot?: boolean; // controller: confirms the step in the pilot's place
 }
 
+/** Place proposed by the controller, now: the aircraft only goes there once its pilot accepts. */
+export interface PendingMove {
+  lat: number; lon: number; heading: number;
+  stops: boolean; // placed off its route: it waits there for « Continuer »
+  nm: number | null; // along its track, from where the aircraft is (negative = back)
+  force_at: string; // the controller may do without the answer from then on
+}
+/** Instruction of the controller, or change of frequency, the pilot has to answer (server: lib/pilot_notice). */
+export interface PilotNoticeItem {
+  id: string; group: string; code: string; by: string | null;
+  args: { to?: string | null; frequency?: string | null; heading?: number; turn?: "left" | "right" | null; level?: string | null; kt?: number | null; ident?: string; notes?: string[]; dep?: string; arr?: string; names?: string[]; squawk?: string; text?: string };
+}
+export interface AtcMove {
+  id: string; at: string; by: string; answer: "ok" | "wrong" | "refused" | null; mine: boolean; ask: boolean; pending: PendingMove | null;
+}
 export interface FlightSummary {
   /** aircraft moved by its controller; `ask`: this pilot has not said yet whether the place is right */
-  atc_move?: { id: string; at: string; by: string; answer: "ok" | "wrong" | null; mine: boolean; ask: boolean } | null;
+  atc_move?: AtcMove | null;
   pilot_fixed?: { at: string; nm: number } | null; // responsible controller: last move made by the pilot
   returned_to_stand?: boolean;
   id: string;
@@ -274,7 +290,28 @@ export interface FlightSummary {
   arr_rwy?: string | null;
   vector?: VectorInfo | null; // radar vector in progress
   ground_kt?: number; // ground speed, 0 on the ground
+  call?: { id: string; at: string; seen: boolean; silent: boolean; ack: boolean } | null; // controller in charge: their call to the pilot
+  ceiling_ask?: { to: string; fl: number; above: boolean; mine: boolean } | null; // the pilot was asked whether they are under the ceiling
+  handoff?: { to: string | null; frequency: string | null; auto_at: string } | null; // for the controller in charge: at the limit of their airspace
+  transferred?: { id: string; from: string | null; to: string | null; frequency: string | null; mine: boolean; left: boolean } | null; // just changed controller
 }
+
+/** Frequency numbers of an airport or a centre, for the administrators. */
+export interface FrequencyRow { position: "APP" | "TWR" | "GND" | "CTR"; frequency: string | null; original: string | null; source: "admin" | "ourairports" | "communaute" | null; by: string | null; open: string | null }
+export interface FrequencyPlace { icao: string; name: string; positions: FrequencyRow[] }
+
+/** Highest level of an approach (server: lib/ceilings). */
+export interface Ceiling {
+  key: string;
+  icao: string;
+  name: string;
+  fl: number;
+  published: number | null;
+  source: "admin" | "publie" | "defaut";
+  open: boolean;
+  by: string | null;
+}
+export interface CeilingPage { default: number; min: number; max: number; items: Ceiling[] }
 
 /** Radar vector given by the controller in charge (server: engine.vector_info). */
 export interface VectorInfo {
@@ -303,6 +340,9 @@ export interface FlightDetail extends FlightSummary {
   can_edit_dep_rwy?: boolean; // controller: correct the runway (the route is re-planned)
   push_plan?: { dir: string; to: { lat: number; lon: number } } | null; // given by the controller, started by the pilot
   can_give_push?: boolean;
+  runway_plan?: { backtrack: boolean; takeoff: boolean } | null; // line-up / take-off chosen by the controller, started by the pilot
+  can_give_runway?: boolean;
+  can_backtrack?: boolean;
   can_nudge?: boolean;
   pilot_fix?: { max_nm: number; forward_left: number; wait_until: string | null; blocked: string | null } | null; // controlled pilot: own moves, within limits
   can_stop_taxi?: boolean; // « Stop / Reprendre » while taxiing (ATC if controlled, pilot otherwise)
@@ -319,6 +359,7 @@ export interface FlightDetail extends FlightSummary {
   step_prev?: string | null;
   step_next?: string | null;
   pilot_moves_left?: number | null;
+  skipped?: boolean; // moved along its route to arrive at once: will not count
   pilot_moves_wait_min?: number;
   controller_name: string | null;
   is_controller: boolean;
@@ -335,7 +376,7 @@ export interface FlightDetail extends FlightSummary {
   controlled: boolean;
   can_edit_taxi_out: boolean;
   can_edit_taxi_in: boolean;
-  abandon_at?: string | null; // landed and not moving: cancelled at that time
+  abandon_at?: string | null; // not moving, landed or still at its departure: cancelled at that time
   can_edit_dep_gate: boolean;
   can_edit_arr_gate: boolean;
   can_pick_holding: boolean;
@@ -349,7 +390,12 @@ export interface FlightDetail extends FlightSummary {
   reject_until?: string | null;
   lineup?: number[][] | null;
   lineup_backtrack?: boolean;
-  can_replay?: boolean; // the pilot of the flight, the responsables and the administrators
+  transfer_to?: { callsign: string | null; type: string | null; frequency: string | null }[]; // who may take the flight next, null = UNICOM
+  can_take_back?: boolean;
+  can_call?: boolean;
+  pilot_notices?: (Pick<PilotNoticeItem, "id" | "code" | "args"> & { ack: boolean })[]; // controller in charge: instructions given, answered or not
+  ceiling_join?: { to: string; frequency: string; fl: number }[]; // pilot: approaches they may join by saying they are under the ceiling
+  direct_max?: number | null; // controller: last point a direct may go to (the TOD is never skipped)
   toc_nm?: number | null;
   tod_nm?: number | null;
   can_edit_strip: boolean;
@@ -450,6 +496,7 @@ export interface Strip extends StripIn {
   updated_by: string | null;
   updated_at: string | null;
   can_edit: boolean; // server-side: the flight concerns one of my positions
+  side: "dep" | "arr" | "transit" | null; // section of the board for the airport / sector asked
   controller_callsign: string | null;
 }
 
@@ -467,7 +514,7 @@ export interface FrequencyInfo {
   icao: string;
   position: string;
   frequency: string | null;
-  source: "ourairports" | "communaute" | null;
+  source: "admin" | "ourairports" | "communaute" | null;
   name: string | null;
   open_positions: string[];
   missing_before: string[];
@@ -483,14 +530,22 @@ export interface AtcLevel {
   manual: 1 | 2 | 3 | null;
   free: boolean;
   controlled: number;
+  sessions: number;
+  lost: number; // levels lost for lack of practice
+  drop_at: string | null; // when the next one goes
   rating: number | null;
-  next: { name: string; flights: number; missing: number; rating: number | null } | null;
+  next: { name: string; missing: number; missing_sessions: number; rating: number | null } | null;
 }
 
 export interface AtcLevelSettings {
   confirme: number;
+  sessions_confirme: number;
+  rating_confirme: number;
   expert: number;
-  rating: number;
+  sessions_expert: number;
+  rating: number; // Expert
+  drop_days: number;
+  drop_all_days: number;
   by: string | null;
   at: string | null;
   big: { icao: string; name: string }[];
@@ -526,6 +581,7 @@ export interface AtcPosition {
   radius_nm: number;
   fir_id: string | null;
   tracon_id: string | null;
+  ceiling_fl?: number | null; // approach: highest level it controls
   opened_at: string;
   last_seen: string;
 }
@@ -821,6 +877,23 @@ export interface PlanningIn {
   frequency?: string | null;
   start: string; // HH:MM UTC
   end: string;
+}
+
+export interface PlanningWeek {
+  monday: string;
+  deadline: string;
+  /** deadline as a day and an hour in Paris */
+  day: string;
+  time: string;
+  counted: boolean;
+  moved: boolean;
+  closed: boolean;
+  mine: "a_inscrire" | "annoncee" | "tenue" | "absence" | "attente" | "manquee" | null;
+  missing: string[] | null;
+}
+export interface PlanningRule {
+  weeks: PlanningWeek[];
+  can_edit: boolean;
 }
 
 export interface PlanningRequest {

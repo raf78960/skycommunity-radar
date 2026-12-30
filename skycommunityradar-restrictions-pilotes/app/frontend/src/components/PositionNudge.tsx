@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight, Crosshair, SkipBack, SkipForward } from "lucide-react";
 import { apiPost } from "@/lib/api";
-import { useFlightMutation } from "@/lib/hooks";
+import { movedText, useFlightMutation } from "@/lib/hooks";
 import type { FlightDetail } from "@/lib/types";
 import { fmtMeters } from "@/lib/phases";
 
@@ -37,7 +37,7 @@ export default function PositionNudge({ flight: f }: { flight: FlightDetail }) {
   const big = takeoff ? 1 : air ? fix?.max_nm ?? 25 : 200 * M;
   const locked = fix ? !!fix.blocked || wait > 0 : f.pilot_moves_left === 0;
   const send = (body: { delta_nm?: number; waypoint?: "prev" | "next"; from_index?: number; from_nm?: number }, success?: string) =>
-    m.mutate({ fn: () => apiPost<FlightDetail>(`/flights/${f.id}/nudge`, { ...body, version: f.version }), ...(success ? { success } : {}) });
+    m.mutate({ fn: () => apiPost<FlightDetail>(`/flights/${f.id}/nudge`, { ...body, version: f.version }), success: (d) => movedText(success ?? tr("Avion déplacé"))(d) });
   const nm = Number(fromNm.replace(",", "."));
   const nmOk = fromNm.trim() !== "" && Number.isFinite(nm) && nm >= 0 && nm <= 500;
   const canFix = air && !takeoff && !inVector && !inHold;
@@ -48,7 +48,7 @@ export default function PositionNudge({ flight: f }: { flight: FlightDetail }) {
       nm === 0 ? tr("Avion recalé sur {0}", [fixPoint.ident]) : tr("Avion recalé à {0} NM {1} {2}", [nm, after ? tr("après") : tr("avant"), fixPoint.ident]));
   };
   const fmt = (v: number) => (air && v >= 1 ? `${v} NM` : fmtMeters(v));
-  const seg = "flex h-8 flex-1 items-center justify-center gap-1 whitespace-nowrap px-2 text-[11px] font-semibold text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50";
+  const seg = "flex h-8 min-w-0 flex-auto items-center justify-center gap-0.5 whitespace-nowrap px-1 sm:gap-1 sm:px-2 text-[11px] font-semibold text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-50";
   return (
     <div className="space-y-1.5" data-testid="position-nudge">
       <div className="text-[11px] text-muted-foreground">{takeoff ? tr("Au décollage") : inVector ? tr("En vecteurs") : inHold ? tr("Dans le hold") : air ? tr("Sur la route") : tr("Sur le roulage")}</div>
@@ -68,6 +68,9 @@ export default function PositionNudge({ flight: f }: { flight: FlightDetail }) {
             ? tr("Déplacements épuisés : prochain possible dans {n} min", { n: f.pilot_moves_wait_min })
             : tr("Déplacements restants : {n}", { n: f.pilot_moves_left })}
         </div>
+      )}
+      {!fix && air && f.pilot_moves_left != null && (
+        <p className="text-[11px] text-muted-foreground" data-testid="pilot-skip-rule">{tr("Un vol fait en moins de la moitié du temps prévu ne compte pas.")}</p>
       )}
       <div className="flex divide-x divide-border overflow-hidden rounded-lg border border-border bg-background/40">
         {air && !takeoff && !inVector && !fix && (
@@ -113,12 +116,12 @@ export default function PositionNudge({ flight: f }: { flight: FlightDetail }) {
               ))}
             </div>
             <select value={fromIdx} onChange={(e) => setFromIdx(e.target.value)}
-              className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 font-mono text-xs" data-testid="position-fix-point">
+              className="h-8 min-w-28 flex-1 rounded-md border border-border bg-background px-2 font-mono text-xs" data-testid="position-fix-point">
               <option value="">{tr("Point…")}</option>
               {f.route.map((w, i) => (w.ident ? <option key={i} value={i}>{w.ident}</option> : null))}
             </select>
             <button type="button" onClick={recaler} disabled={!fixPoint || !nmOk || m.isPending || locked}
-              className="flex h-8 items-center gap-1 rounded-md bg-[color:var(--sc-primary)] px-2.5 text-[11px] font-semibold text-white hover:bg-[color:var(--sc-primary-hover)] disabled:opacity-50"
+              className="flex h-9 basis-full items-center justify-center gap-1.5 rounded-md bg-[color:var(--sc-primary)] px-2.5 text-xs font-semibold text-white hover:bg-[color:var(--sc-primary-hover)] disabled:opacity-50"
               data-testid="position-fix-go">
               <Crosshair className="h-3 w-3" /> {tr("Recaler")}
             </button>

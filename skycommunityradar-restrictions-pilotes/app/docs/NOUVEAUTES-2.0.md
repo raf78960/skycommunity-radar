@@ -31,8 +31,9 @@ Notes tenues au fur et à mesure, pour préparer le compte rendu de sortie.
 - **Étiquettes des avions mieux rangées** : elles se placent toutes seules pour se chevaucher le moins possible.
 - **Couleurs des zones** : centre en violet, approche en bleu, tour en rouge, sol en vert. Les zones ouvertes ressortent mieux, et s'éclaircissent quand on zoome sur l'aéroport.
 - **Thème de Noël** : la mer prend un vert sapin bleuté qui va avec la terre, et le logo devient le vrai logo de Noël de SkyCommunity, avec son bonnet.
+- **Thème de Noël, page de connexion** : feux d'artifice en fond (moins nombreux sur téléphone, absents si l'appareil demande moins d'animations) et musique de Noël. C'est « Carol of the Bells » en version orchestre (White_Records, gratuite sous licence Pixabay), en boucle ; elle n'est téléchargée que si elle est jouée. La musique démarre dès l'arrivée si le navigateur l'accepte, sinon au tout premier clic, toucher ou touche du clavier, le bouton « Musique » la coupe jusqu'à la prochaine visite ; elle s'arrête en quittant la page.
 - **Icône sur iPhone** : le logo est moins zoomé, il ne touche plus les bords.
-- **Le pilote contrôlé confirme ses étapes** : repoussage, roulage, alignement, décollage, atterrissage, parking… c'est lui qui clique. Le contrôleur donne la direction du repoussage, le roulage, la navigation et les vecteurs. Si le pilote ne réagit pas, le contrôleur peut confirmer à sa place 2 minutes après que l'étape est devenue possible.
+- **Le pilote contrôlé confirme ses étapes** : repoussage, roulage, alignement, décollage, atterrissage, parking… c'est lui qui clique. Le contrôleur donne la direction du repoussage, le roulage, la navigation et les vecteurs. Si le pilote ne réagit pas, le contrôleur peut confirmer à sa place 1 minute après que l'étape est devenue possible.
 - **Vecteurs** : en visant sur la carte, une ligne montre le cap, le virage et la distance avant de cliquer. Elle reste affichée jusqu'à ce que le vecteur soit donné.
 - **Aéroports de la route** : un point au début et à la fin de la route, avec le code de l'aéroport à côté, sans jamais recouvrir une fréquence ou un avion.
 - **Zones des fréquences ouvertes** : elles restent affichées à tous les niveaux de zoom.
@@ -54,6 +55,13 @@ Notes tenues au fur et à mesure, pour préparer le compte rendu de sortie.
 - **Verrouiller sa fréquence** : un contrôleur peut fermer son salon vocal aux nouveaux venus depuis le site (urgence…), puis le rouvrir. Ceux qui sont déjà dedans restent. Les autres membres voient « Fréquence verrouillée par le contrôleur ». Lui seul peut le faire, sur sa propre fréquence. **Ne marche qu'une fois le bot mis à jour** : voir `docs/BOT-VERROUILLAGE.md`. La liaison actuelle avec le bot ne change pas.
 - **Déplacer un avion sur la carte (contrôleur)** : trois boutons clairs. « Replacer sur sa route » : l'avion suit la souris sur sa route, un clic à côté est refusé. « Placer librement » : l'avion s'arrête, puis « Continuer » lui fait rejoindre sa route en direct vers le point choisi (noté comme un direct). « Mettre en pause » / « Continuer ».
 - **Position confirmée par le pilote** : quand le contrôleur déplace un avion, son pilote reçoit un message avec « Confirmer » et « Mauvaise position ». Le contrôleur voit la réponse. Rien n'est bloqué en attendant.
+- **Une fréquence par semaine (ATC)** : chaque ATC inscrit au moins une fréquence au planning avant la date limite (le dimanche à 23h59, heure de Paris), puis l'ouvre sur l'horaire annoncé, au moins 1 heure s'il a du trafic (30 minutes sinon). Une ouverture non inscrite est un bonus. Après la date limite, tout le monde peut encore ajouter des créneaux dans la semaine : ils sont en plus, et n'évitent ni n'enlèvent le signalement de ceux qui n'avaient rien inscrit à temps. Une absence justifie seulement si elle couvre toute la semaine, ou le jour de la date limite (pour ne rien avoir inscrit), ou le jour de la fréquence inscrite si elle est posée avant l'horaire (pour ne pas l'avoir ouverte). Sinon, un signalement automatique part si rien n'est inscrit, ou si rien d'annoncé n'a été ouvert.
+- **Absences trop tardives** : une absence posée après la date limite, ou après l'heure de la fréquence manquée, ne justifie rien et n'enlève jamais un signalement.
+- **Absences répétées (ATC)** : si un ATC échappe à sa fréquence grâce à une courte absence deux semaines de suite, ou trois fois en huit semaines, le Responsable ATC et les administrateurs reçoivent une alerte (cloche, historique, Discord). Ce n'est pas un signalement.
+- **Date limite réglable** : le Responsable ATC et les administrateurs la changent sur la page Planning, et voient qui n'est pas encore inscrit. Si elle est repoussée après coup, les signalements pas encore traités sont retirés. Première semaine : lundi 28/12 à 23h59.
+- **Signalements automatiques sur Discord** : un message est préparé pour le salon de validation ATC (type `signalement_auto`), un seul par motif et par date limite.
+- **Vols sautés** : un vol terminé en moins de la moitié du temps prévu ne compte plus (nombre de vols, heures, classement, compagnie, badges). Il reste dans l'historique, et le pilote est prévenu sur la fiche du vol. Les anciens vols sont jugés de la même façon ; les badges déjà gagnés restent.
+- **Recaler depuis un point, sur téléphone** : la liste des points n'est plus coupée, le bouton « Recaler » est en dessous sur toute la largeur.
 - **Recalage par le pilote contrôlé** : en vol, il peut corriger lui-même sa position le long de sa route (25 NM maximum en route, 10 NM en approche, une fois par minute, 100 NM vers l'avant sur tout le vol). Le contrôleur est prévenu et garde la main pendant un vecteur ou une attente.
 - **Avis dès la fermeture d'une fréquence** : quand un contrôleur ferme, les pilotes en vol qu'il a contrôlés peuvent donner leur avis tout de suite, ou plus tard.
 - **Compte Créateur** : ses avis sont publiés tout de suite, ses changements du planning sont appliqués sans validation (sur tous les créneaux), ses signalements sont validés d'office et il annule ses pré-ouvertures sans demande. Il peut aussi passer de Pilote à ATC à tout moment, et voler et contrôler en même temps.
@@ -72,20 +80,23 @@ Notes tenues au fur et à mesure, pour préparer le compte rendu de sortie.
 - **Téléphone** : les cases de date et d'heure ne se chevauchent plus, les messages s'affichent au-dessus du menu du bas au lieu de le cacher, et il y a moins de vide sous ce menu.
 - **Page « Activité »** : c'est l'ancien « Suivi des membres », renommé et réorganisé. Pilotes ou ATC en haut, puis cinq onglets : À traiter, Membres, Absences, Réglages, Historique. Elle s'ouvre sur ce qui attend une réponse. Les membres se filtrent par état et se cherchent par nom, et les actions s'ouvrent avec « Gérer ».
 - **Administration réorganisée** : un menu par rubrique (Membres, Vols, Avis, Compagnies, Logs, Sécurité, Créateur), une recherche pour les membres et les vols, le nombre d'avis en attente, et des logs rangés par jour.
-- **Historique des vols** : page refaite, avec un bloc par jour et le trajet dessiné (départ, durée réelle, arrivée, heures UTC). Elle est maintenant ouverte aux pilotes, avec un bouton « Mes vols ». Revoir un vol en replay reste réservé à son pilote, aux responsables et aux administrateurs.
+- **Historique des vols** : page refaite, avec un bloc par jour et le trajet dessiné (départ, durée réelle, arrivée, heures UTC). Elle est maintenant ouverte aux pilotes, avec un bouton « Mes vols ». Chaque vol peut être revu en replay.
 - **Suspendre plusieurs membres d'un coup** : dans Administration, cocher les membres, choisir 24 h, 7 jours, 30 jours ou un nombre de jours, avec un motif. La suspension peut aussi être levée d'un coup. Le Créateur n'est jamais touché, et seul le Créateur peut suspendre un administrateur.
 - **Menu** : « Signalements » est placé juste avant « Profil », et s'appelle « Signalement » sur téléphone.
 - **Formation Pilote et Formation ATC refaites** : un radar vide et totalement séparé du vrai. On n'y voit aucun vrai vol ni aucune vraie fréquence, et personne d'autre ne voit ce qu'on y fait. Rien n'est envoyé sur Discord ni compté. Tout s'efface quand on quitte la formation ou qu'on se déconnecte.
 - **Vol fictif rapide** (en formation) : un vol créé en quelques secondes sans SimBrief, au poste de stationnement ou déjà en arrivée. Jusqu'à 6 vols en même temps. L'import SimBrief reste possible.
 - **Fréquences fictives** (en formation, côté pilote et côté ATC) : elles s'affichent sur la carte comme les vraies, pour montrer un vol non contrôlé puis contrôlé.
-- **Côté pilote / Côté ATC** (en formation) : un bouton passe d'un point de vue à l'autre en gardant les mêmes vols et les mêmes fréquences. Côté ATC, le bouton « Réponse du pilote » joue la réponse sans attendre 2 minutes. Le côté ATC n'est pas disponible sur téléphone.
+- **Côté pilote / Côté ATC** (en formation) : un bouton passe d'un point de vue à l'autre en gardant les mêmes vols et les mêmes fréquences. Côté ATC, le bouton « Réponse du pilote » joue la réponse sans attendre 1 minute. 
+- **Pas de formation sur téléphone** : la Formation Pilote et la Formation ATC se font sur ordinateur ou tablette, administrateurs compris. Sur téléphone, elles sont affichées avec un cadenas et l'explication.
 - **Deux rôles Instructeur** : le rôle Discord « Instructeur ATC » ouvre la Formation ATC, et « Instructeur Pilote » ouvre la Formation Pilote. Avant, un seul rôle était possible et il fallait le régler sur l'hébergement, d'où des instructeurs sans accès. Les administrateurs gardent les deux. Chaque rôle a son badge. L'identifiant du rôle « Instructeur Pilote » a été corrigé.
 - **Rôles manquants après une mise à jour** : quand le site apprend un nouveau rôle Discord, tous les membres qui l'ont déjà le reçoivent au redémarrage. Avant, il fallait que chacun revienne sur le site, et les listes montraient d'anciens rôles.
 - **Bouton « Resynchroniser »** (Administration) : il affiche les rôles lus sur Discord, et une erreur claire si le jeton du bot est refusé. Avant, il disait que tout allait bien même sans réponse de Discord.
 - **Bloc-notes** pour les pilotes et les ATC : un bouton dans la barre du haut ouvre une petite fenêtre qu'on déplace et qu'on agrandit sur ordinateur (sous la barre du haut sur téléphone). Jusqu'à 20 pages qu'on peut renommer d'un clic sur l'onglet, enregistrées toutes seules sur le compte et retrouvées sur tous les appareils. Côté pilote, un bouton ajoute une fiche de clairance à remplir. Personne d'autre ne peut lire ces notes sur le site.
 - **Téléphone** : l'heure en haut s'affiche sans les secondes sur les petits écrans.
-- **Page de connexion** : « Version 2.0 » s'affiche dans le même cadre bleu que dans la barre du haut. Le troisième encadré présente les formations, et le bas de page est dessiné comme un strip de contrôleur (communauté, simulateur, plateformes, confidentialité). Une ligne en direct montre le nombre de vols en cours et de contrôleurs en ligne (jamais les noms ; rien quand il n'y a personne). « Soutenir » est en haut à droite, et la page est plus courte.
+- **Page de connexion** : « Version 2.0 » s'affiche dans le même cadre bleu que dans la barre du haut. Le troisième encadré présente les formations, et le bas de page est dessiné comme un strip de contrôleur (communauté, simulateur, plateformes, confidentialité). « Soutenir » est en haut à droite, et la page est plus courte.
 - **Page de connexion sur téléphone** : plus compacte. Le bas de page tient sur deux lignes, le radar est centré sur le logo, et « Soutenir » et la langue sont de chaque côté. Le trait de couleur à gauche du bandeau du bas est enlevé partout.
+- **Haut de l'écran sur iPhone (site ouvert depuis l'écran d'accueil)** : depuis iOS 26, l'iPhone floute le haut des applis web, jusqu'à 43 points sous l'heure. Une vraie barre pleine tient maintenant le bord du haut, ce qui évite le flou sur une icône récente. Une icône ajoutée avant la 2.0 garde son ancien réglage : tout y commence sous la zone floue. Il suffit de supprimer cette icône et de la remettre pour gagner la place. Bas de la page de connexion corrigé sur les téléphones pliables ouverts.
+- **Bloc-notes bloqué sur « Chargement… »** : fermé sans rien écrire dedans, il ne se rouvrait plus avant de recharger la page. Corrigé.
 - **Remarque des strips bien visible** : elle s'affiche dans un encadré jaune, en haut du strip, juste sous le vol.
 - **Avis plus utiles** : le commentaire est obligatoire (20 caractères au minimum), avec un petit mot qui rappelle qu'un avis sert à conseiller et à faire progresser, et un exemple selon qu'on note un pilote ou un contrôleur.
 - **Notification quand on reçoit un avis** : dès que l'avis est publié, la personne est prévenue dans la cloche (et par un message à l'écran si elle est sur le site), avec la note et le commentaire. Un clic ouvre ses avis.
@@ -139,6 +150,7 @@ Notes tenues au fur et à mesure, pour préparer le compte rendu de sortie.
 
 - **Nouvelle page « Événements »** dans le menu : les soirées à venir et les soirées passées, avec la date, l'heure UTC et l'heure chez soi, les aéroports, une image et une description.
 - **Inscriptions** : on s'inscrit comme pilote, ou on prend une position de contrôle (approche, tour ou sol de chaque aéroport). Une position n'a qu'un seul contrôleur, et les niveaux ATC s'appliquent. On peut changer d'avis ou se désinscrire jusqu'à la fin.
+- **Positions au choix** : à la création, on choisit pour chaque aéroport les positions ouvertes (approche, tour, sol, ou aucune), et une ligne « Tous » règle tous les aéroports d'un coup. Le choix reste modifiable, sauf pour une position déjà prise. 12 aéroports au plus (6 avant).
 - **Création** par le Créateur, les administrateurs, le Responsable ATC et le Responsable Pilotes. Ils peuvent modifier, annuler, ou retirer un inscrit.
 - **Cloche** : tout le monde est prévenu d'un nouvel événement ; les inscrits le sont aussi d'un changement d'horaire, d'une annulation, et une heure avant le début.
 - Les événements n'existent pas en formation, et rien n'est envoyé au bot Discord.
@@ -147,9 +159,11 @@ Notes tenues au fur et à mesure, pour préparer le compte rendu de sortie.
 
 - **Heures ATC** : comptées en continu, de l'ouverture à la fermeture de la fréquence. Les anciennes heures sont recalculées une fois à partir du journal ; l'ancien chiffre est conservé.
 - **Heures de vol** : comptées seulement quand le pilote touche « Terminer le vol ». Un rappel s'affiche à l'arrivée au parking.
-- **Niveaux ATC** : Débutant (petits et moyens aéroports), Confirmé (grands aéroports, dès 15 vols contrôlés), Expert (centres, dès 50 vols contrôlés et 3,5/5 de moyenne à partir de 3 avis). Un débutant peut ouvrir la tour ou le sol d'un grand aéroport si un Confirmé ou un Expert tient l'approche.
+- **Niveaux ATC** : Débutant (petits et moyens aéroports), Confirmé (grands aéroports : 15 vols contrôlés, 8 sessions et 3/5 de moyenne), Expert (centres : 50 vols contrôlés, 25 sessions et 4/5 de moyenne). La note compte à partir de 3 avis. Un débutant peut ouvrir la tour ou le sol d'un grand aéroport si un Confirmé ou un Expert tient l'approche.
+- **Sessions** : une session compte quand la fréquence reste ouverte au moins 1 heure, avec au moins un avion d'un autre pilote. Une coupure suivie d'une reprise reste la même session. Les sessions d'avant sont retrouvées une fois dans le journal, au premier démarrage.
+- **Baisse de niveau sans pratique** : sans session pendant 45 jours, un contrôleur descend d'un niveau ; après 90 jours, il redevient Débutant. Il est prévenu dans la cloche 7 jours avant. Il remonte d'un niveau toutes les 3 sessions. Une absence acceptée protège l'accès, pas le niveau. Un niveau fixé à la main ne baisse pas. Les deux délais se changent dans Activité → ATC → Réglages.
 - **Un cadenas explique pourquoi** une position est refusée et ce qu'il manque. Même règle pour les pré-ouvertures et le planning. La formation reste libre.
-- **Réglages des niveaux** dans Activité › ATC › Réglages, pour les administrateurs et le Responsable ATC : nombre de vols, note, liste des 209 grands aéroports, niveau d'un membre fixé à la main.
+- **Réglages des niveaux** dans Activité › ATC › Réglages, pour les administrateurs et le Responsable ATC : nombre de vols, nombre de sessions, note de chaque niveau, liste des 209 grands aéroports, niveau d'un membre fixé à la main.
 - Le titre d'heures « Contrôleur confirmé » s'appelle maintenant « Contrôleur régulier », pour ne pas le confondre avec le niveau Confirmé.
 
 ## Vérification générale avant publication
@@ -184,9 +198,86 @@ Notes tenues au fur et à mesure, pour préparer le compte rendu de sortie.
 
 ## Partenaire
 
-- **Bandeau M-Heberge** : une ligne fine en haut du radar, qui ouvre https://m-heberge.com dans un nouvel onglet. Une croix la cache jusqu'à la prochaine visite. Absent en formation.
+- **Bandeau M-Heberge** : une ligne fine en haut du radar, qui ouvre https://m-heberge.com dans un nouvel onglet. Une croix la cache jusqu'à la prochaine visite. Absent en formation. Ses couleurs suivent le thème du site (Noël, Halloween, Pâques).
+- **Rôle Partenaire** : le rôle Discord Partenaire affiche un badge « Partenaire » sur le profil et dans les listes. Il ne donne aucun droit.
 
 ## Nouveau nom
 
 - SkyCommunity Radar devient **SkyRadar**, en un seul mot, sur le site comme pour l'application installée.
 - Le numéro de version est affiché dans la barre du haut, sur la page de connexion et dans le profil.
+
+## Mise à jour de la 2.0 : vos retours (28 décembre 2026)
+
+Le site reste en « Version 2.0 ».
+
+**Au sol**
+- **Repoussage** : un pilote qui a aussi le rôle administrateur recevait « Indiquez l'orientation de l'avion », alors que le contrôleur l'avait déjà donnée. Corrigé : tout le monde a le même bouton.
+- **Flèche de repoussage** : redessinée, identique sur tous les téléphones et ordinateurs. Elle montre où l'avion s'arrête et vers où pointe son nez, sans se cacher sous l'avion.
+- **Noms du roulage au départ** : plus de voie écrite deux fois (« Echo, Echo ») ni de voie oubliée (Delta à Brest). Corrigé aussi à Paris-CDG, Toulouse, Biarritz et Montpellier.
+- **Roulage à l'arrivée** : dès que la sortie de piste et le poste sont choisis, il s'enregistre tout seul. « Enregistrer » ne sert plus que pour une modification.
+
+**Pilotes**
+- **Boutons plus clairs** : « Confirmer le repoussage », « Confirmer le début du roulage »… avec en dessous ce que le contrôleur a donné (« Nez vers le sud », « Vers le point d'attente E »).
+- **Vol oublié au départ** : après 1 heure sans aucune action (au poste, arrêté au roulage ou au point d'attente), le vol est annulé tout seul et le pilote est prévenu dans la cloche. Dans les 15 dernières minutes, il peut dire « Je suis toujours là ».
+- **Pilote qui ne réagit pas** : le contrôleur peut confirmer à sa place après 1 minute au lieu de 2.
+- **Alerte quand une étape attend le pilote** : un son discret, un grand bandeau en bas de toutes les pages et le titre de l'onglet (« ⚠️ À confirmer »). Au départ : repoussage, roulage, point d'attente, piste. À l'arrivée : roulage au poste, « Choisir mon poste » sans contrôleur, puis « Terminer le vol ». Rappel plus marqué après 30 secondes. Sans contrôleur, au point d'attente et sur la piste, c'est un simple rappel qui insiste moins.
+- **Un seul clic** pour confirmer ce que le contrôleur a donné (repoussage, roulage, alignement, décollage, roulage à l'arrivée), au lieu de deux.
+- **Réglage du son** : volume, couper, « Tester le son », dans le profil (« Préférences ») et à la création du vol. La page doit rester ouverte, même derrière le simulateur. Pas de son sur un téléphone verrouillé.
+
+**Contrôleurs**
+- **Au point d'attente, c'est l'ATC qui choisit** : « S'aligner et maintenir », « S'aligner et décoller », et quand l'avion n'entre pas au début de la piste, « Remonter la piste et maintenir » ou « Remonter la piste et décoller ». Le pilote ne voit que ce choix et confirme quand il commence. S'il maintient sur la piste, l'ATC a ensuite « Autoriser le décollage », qu'il peut annuler tant que le pilote n'a pas confirmé. Sans réponse après 1 minute, l'ATC peut confirmer à sa place. Sans contrôleur, le pilote choisit comme avant.
+- **Fréquence qui se fermait toute seule** : le site croyait l'ATC déconnecté dès que la page du radar était cachée (simulateur en plein écran, autre onglet, fenêtre réduite) ou qu'une autre page du site était ouverte (planning, historique…) pendant 10 minutes. Toutes les pages envoient maintenant un signe de présence, même cachées. Si la connexion est vraiment perdue, l'ATC voit un message qui l'explique. Un redémarrage du site ne ferme plus les fréquences.
+- **Fréquence fermée pour inactivité** : quand elle se ferme ainsi avant le temps minimum et que l'ATC ne rouvre pas la même dans les 15 minutes, un signalement automatique part au Responsable ATC. Il s'appelle « Fréquence fermée pour inactivité », pour ne pas le confondre avec une fermeture volontaire. L'ATC voit avant l'heure limite pour rouvrir. S'il revient à temps, son temps continue et rien n'est envoyé. Une panne du site ne compte pas, et les administrateurs ne sont pas concernés.
+- **Strips** : rangés comme de vrais strips (cases, bord rouge au départ, bleu à l'arrivée, jaune en transit), aux couleurs sombres du site, avec les mêmes informations.
+- **Filtre Tous / Départs / Arrivées / Transit** : un départ disparaît du filtre quand il quitte la zone du contrôleur ; un transit n'apparaît que pendant qu'il est dans la zone. Un centre voit son secteur.
+
+**Radar**
+- **Codes d'aéroport** : ils ne clignotent plus et ne sautent plus de place pendant un zoom. Un seul code par aéroport : le deuxième, au bout de la route, disparaît quand une fréquence y est ouverte.
+- **Vols actifs** : cartes redessinées, couleur de l'étape sur le bord, codes des aéroports plus grands.
+- **Bouton Replay** : il est maintenant aussi dans la fiche du vol à droite du radar, où il manquait.
+- **Replays ouverts à tous** : chaque membre connecté peut revoir le replay de n'importe quel vol, depuis la fiche du vol, l'historique ou le profil d'un membre (sa liste de vols y est maintenant visible par tous). Avant, c'était réservé au pilote du vol, aux responsables et aux administrateurs.
+- **Retour depuis un replay** : on revient sur le radar, avec la fiche du vol à droite et sa route sur la carte.
+- **Bannières de profil redessinées** : les sept bannières de la boutique sont maintenant de vraies images faites pour SkyRadar (mer de nuages, crêtes au couchant, écran radar avec ses avions, Voie lactée, piste éclairée, aurore sur un lac, lignes d'or). Elles s'affichent plus grandes sur le profil et dans la boutique. Mêmes noms, mêmes prix : ceux qui en ont déjà acheté une reçoivent la nouvelle version. Source des dessins : `frontend/tools/bannieres`.
+- **Haut de la fiche d'un vol** : le nom du pilote reste sur une ligne, et « Non contrôlé » (ou la fréquence qui contrôle) est aligné sous l'état du vol, comme dans la liste des vols actifs.
+- **Planning ATC dans l'ordre APP → TWR → GND** : on ne s'inscrit à la tour que si l'approche est déjà au planning, et au sol que si l'approche et la tour y sont, avec d'autres contrôleurs. Sinon le site propose la position qui manque.
+- **Planning : passage automatique** : quand une position est retirée du planning ou change d'heure, le contrôleur juste en dessous prend sa place avec les mêmes heures, et ainsi de suite. Il est prévenu dans la cloche du site et en message privé Discord. S'il ne peut pas (niveau insuffisant, position déjà prise), rien ne bouge et il est prévenu aussi.
+- **Pré-ouverture du Créateur** : pas de délai d'une heure pour lui seul, pour faire des essais. Tous les autres rôles gardent la règle.
+- **Carte dans Safari** : les avions et les noms des aéroports ouverts sont redessinés à la fin de chaque zoom, pour qu'ils ne disparaissent plus quand on laisse la carte immobile.
+- **Pré-ouverture : la fréquence s'ouvre toute seule** à l'heure annoncée, sur le radar et sur Discord, comme avec le bouton « Ouvrir ». Si ce n'est pas possible (approche encore fermée, contrôleur en vol…), le site réessaie pendant 30 minutes et affiche la raison. Le contrôleur est prévenu avec un son. S'il n'est pas là, la fréquence se ferme après 10 minutes, sans heures comptées. Une demande d'annulation en attente bloque l'ouverture.
+- **Au point d'attente sans contrôleur** : le pilote a les quatre mêmes choix qu'avec un contrôleur : s'aligner et maintenir, s'aligner et décoller, remonter la piste et maintenir, remonter la piste et décoller. La remontée n'est proposée que si elle est utile.
+- **Avion replacé par le contrôleur : le pilote donne son accord** : le contrôleur propose une position, l'avion continue normalement. Le pilote voit un avion fantôme sur la carte, avec une alerte sonore, et accepte ou refuse. Sans réponse après 1 minute, le contrôleur peut forcer : jamais automatique, noté dans l'historique, et le pilote peut encore signaler une mauvaise position. Après un refus, il ne peut pas forcer. Les ordres (direct, vecteur, attente, pause) restent immédiats.
+- **Bandeau « Installer »** : le radar propose lui-même d'installer l'application, sur ordinateur, tablette et téléphone, avec une croix pour le cacher un mois. Celui de Safari ne revient pas une fois fermé, et un site ne peut pas l'afficher. Chrome et Edge ouvrent directement leur fenêtre d'installation ; sur Safari, on voit où cliquer. L'installation reste aussi dans le profil.
+- **Espace vide en bas de la page (Safari sur Mac)** : quand on fermait le bandeau « installer l'application » de Safari, la page gardait son ancienne hauteur. Sur ordinateur, elle est maintenant accrochée aux bords de la fenêtre.
+- **Champs de recherche** : plus de texte coupé dans l'historique, dans la barre du haut sur tablette ni pour la fréquence du planning.
+- **Vol terminé** : le bloc « Phase du vol » dit qu'il n'y a plus d'étape à confirmer, au lieu de rester vide, et la barre affiche 100 % au lieu de 0 %.
+
+## Contrôle en vol : plafonds, transferts et directs (29 décembre 2026)
+
+- **Plafond des approches** : le niveau maximum est écrit sous le nom de l'approche sur la carte (par exemple « FL 145 » à Marseille). Un seul chiffre par approche. En dessous, l'avion est avec l'approche ; au-dessus, avec le centre s'il est ouvert, sinon il n'est plus contrôlé. Les niveaux viennent de VATGlasses ; quand il n'y en a pas, c'est FL 195.
+- **Page « Plafonds » (administrateurs)** : chercher une approche, changer son niveau ou revenir à celui d'origine.
+- **Transfert par le contrôleur** : à la limite de la zone, le contrôleur est prévenu et choisit « Transférer » (au centre, ou à l'approche suivante), « Libérer sur UNICOM » s'il n'y a personne, ou « Garder » (nouveau rappel 5 minutes plus tard). S'il ne fait rien, le transfert se fait seul après 3 minutes. C'est pareil en descente, et d'une approche à une autre. Le pilote n'a rien à cliquer.
+- **Entrée dans une approche : le pilote confirme son altitude** : l'altitude du radar est celle du plan, pas celle du simulateur. Quand le radar place l'avion dans une approche et sous son plafond, le pilote reçoit une question avec un son : « Êtes-vous au FL 145 ou en dessous ? ». « Oui » : il passe tout de suite avec l'approche. « Non, plus haut » : il reste avec son contrôleur, à qui le site propose le centre, ou UNICOM si le centre est fermé ; le pilote garde un bouton « J'y suis » à cliquer quand il descend, et la question revient après 2 minutes, puis toutes les 5 minutes. Sans aucune réponse, le passage se fait seul après 3 minutes ; après un « non », il n'est jamais forcé vers l'approche. Valable pour les arrivées, les transits, les approches collées, et en venant d'un centre ou d'un espace non contrôlé. Au décollage, pas de question.
+- **Toutes les sorties possibles pour le contrôleur** : approche voisine directement (sans passer par le centre), centre, UNICOM, contrôleur précédent si l'avion est arrivé trop tôt, ou n'importe quelle autre approche ou centre ouvert. Ce qu'un contrôleur décide passe toujours avant le radar.
+- **Personne ne reste bloqué** : un vol que personne ne contrôle peut être pris par l'approche ou le centre où il se trouve (« Prendre le vol »), et son pilote peut rejoindre une approche depuis sa fiche (« Rejoindre une approche »). Si un contrôleur ferme, le suivant est proposé. À l'atterrissage, le vol revient toujours à l'aéroport d'arrivée.
+- **Directs et TOD** : un contrôleur ne peut plus donner un direct vers un point situé après le TOD tant que l'avion ne l'a pas passé. Le site le refuse et indique jusqu'où aller. S'il ne reste aucun point avant le TOD, le premier point suivant reste possible et le TOD est gardé sur le trajet. Un hold reste possible partout.
+- **Bug corrigé, descente avant le TOD** : certains plans SimBrief donnaient des altitudes de descente bien avant le TOD. L'avion garde maintenant son niveau jusqu'au TOD. Valable pour les vols importés après la mise à jour.
+- **Bug corrigé, TOC et TOD qui disparaissaient** : ils restent sur la carte, même après un direct ou quand l'avion est dessus.
+- **Page « Fréquences » (administrateurs)** : corriger le numéro d'une fréquence (approche, tour, sol ou centre), ou revenir au numéro d'origine. Il sert dès la prochaine ouverture. Le planning et les pré-ouvertures qui avaient l'ancien numéro suivent ; une fréquence déjà ouverte garde le sien. La liaison avec le bot ne change pas.
+
+## Alertes sonores du pilote et appel par l'ATC (29 décembre 2026)
+
+- **Chaque consigne de l'ATC sonne** : cap, niveau et vitesse, direct, hold, piste changée, poste changé, code transpondeur, arrêt ou reprise du roulage, nouveau roulage, remise de gaz, décollage interrompu, vol suspendu. Le pilote voit la consigne sur toutes les pages et clique « Bien reçu ». Plusieurs consignes à la suite sont regroupées. Le contrôleur voit « En attente » ou « Bien reçu » dans la fiche du vol.
+- **Changement de fréquence** : à chaque nouveau contrôleur (ou retour sur UNICOM), une alerte sonore donne la fréquence à contacter.
+- **Avion replacé par l'ATC** : une position proposée sonnait déjà. Un avion déjà déplacé (position forcée, ou déplacé par un administrateur) sonne maintenant aussi, sur toutes les pages et plus seulement sur le radar.
+- **Appeler le pilote** : si le pilote ne répond plus, le contrôleur envoie une alerte rouge, plus forte, qui se répète jusqu'à « J'arrive ». Il voit si l'alerte est arrivée, si le son est coupé chez le pilote, ou si sa page semble fermée. Un nouvel appel est possible après 30 secondes.
+- **Limite** : la page SkyRadar doit rester ouverte chez le pilote, même derrière le simulateur. Un son coupé par le pilote reste coupé.
+
+## Absences (29 décembre 2026)
+
+- **Texte plus simple dans le profil** : même bouton, même message et même explication pour toutes les demandes d'absence. Les règles de traitement ne sont affichées qu'aux responsables et aux administrateurs, dans Activité → Absences.
+
+## Roulage et bâtiments (30 décembre 2026)
+
+- **Le roulage ne traverse plus le terminal** : à certains postes (Francfort B23, plusieurs portes de Paris-CDG, Nice, Londres, Lyon…), le tracé partait vers la voie la plus proche, même si elle était de l'autre côté du bâtiment. Le site tient maintenant compte des vrais bâtiments, au départ comme à l'arrivée. Les postes qui étaient déjà bien reliés ne changent pas.
+- **Technique** : les contours des bâtiments viennent d'OpenStreetMap. Ils sont chargés une seule fois par aéroport, au premier roulage, et gardés dans la base (`ground_walls`). Rien à faire à l'installation. Si OpenStreetMap ne répond pas, le roulage marche quand même.
+- **Limite** : quelques portes sont placées à l'intérieur du bâtiment sur OpenStreetMap ; leur tracé en traverse encore un petit bout.

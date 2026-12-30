@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 import os
 
+from lib import planning_order
 from lib.auth import is_creator, require
 from lib.discord_roles import access_of, roles_with_bot, store_roles
 from lib.db import db
@@ -146,9 +147,12 @@ async def _delete_user(u: dict, actor: dict) -> int:
     await db.review_dismissals.delete_many({"user_id": u["id"]})
     await db.simbrief_drafts.delete_many({"user_id": u["id"]})
     await db.absences.delete_many({"user_id": u["id"]})
-    coming = await db.planning.distinct("id", {"user_id": u["id"], "date": {"$gte": utcnow().strftime("%Y-%m-%d")}})
+    await db.atc_sessions.delete_many({"user_id": u["id"]})
+    gone = await db.planning.find({"user_id": u["id"], "date": {"$gte": utcnow().strftime("%Y-%m-%d")}}, {"_id": 0}).to_list(1000)
+    coming = [s["id"] for s in gone]
     await db.planning.delete_many({"id": {"$in": coming}})
     await db.planning_requests.delete_many({"slot_id": {"$in": coming}, "status": "pending"})
+    await planning_order.left(gone)  # those below move up
     await db.notepad_pages.delete_many({"user_id": u["id"]})
     await db.event_signups.delete_many({"user_id": u["id"]})
     # the company of a deleted CEO stays: an administrator hands it over
@@ -241,7 +245,7 @@ RESET_PHRASE = "REMISE A ZERO"
 RESET_COLLECTIONS = ("flights", "reviews", "review_snoozes", "review_dismissals", "atc_handovers", "reports",
                      "planning", "planning_requests", "absences", "preopenings", "announcements", "simbrief_drafts",
                      "events", "flight_tracks", "companies", "company_members", "company_aircraft",
-                     "company_money", "community_events", "event_signups")
+                     "company_money", "community_events", "event_signups", "atc_sessions")
 
 
 class ResetIn(BaseModel):
@@ -265,7 +269,7 @@ async def reset_site(body: ResetIn, user: dict = Depends(require("admin:users"))
     await db.atc_positions.delete_many({})
     await db.notepad_pages.delete_many({"user_id": {"$ne": user["id"]}})  # personal notes of the deleted accounts
     await db.users.update_one({"id": user["id"]}, {"$set": {"atc_seconds": 0}, "$unset": {"inactivity": "", "badges": "", "badges_seen_at": "", "atc_seconds_before": "", "atc_counted_until": "",
-                                                                                        "wallet": "", "bonus": "", "badges_paid": "", "badges_gain": "", "items": "", "style": "", "atc_level": ""}})
+                                                                                        "wallet": "", "bonus": "", "badges_paid": "", "badges_gain": "", "items": "", "style": "", "atc_level": "", "atc_practice": ""}})
     await log_event("admin", "Remise à zéro du site", user, None,
                     f"{counts['comptes']} compte(s), {counts['flights']} vol(s) supprimé(s)")
     return counts

@@ -103,18 +103,30 @@
 }
 
 /* ---- iPhone / iPad ----
-   Site opened from the Home Screen. The iPhone keeps the setting of the day the icon was added:
-   - icon added since version 2.0: the page starts under the clock by itself, the inset should be 0;
-   - older icon: the page is drawn under the clock, and iOS blurs it down to about 18 px below the inset. Nothing is
-     drawn there: 14 px more than the inset, plus the margin of the bar itself.
-   0 in a browser tab, on a computer and in landscape; a quarter more on the small status bars. */
+   Site opened from the Home Screen. Since iOS 26 the iPhone blurs the top of the page, down to about 43 px below the
+   clock, and it keeps the setting of the day the icon was added:
+   - icon added since version 2.0: the page starts under the clock (inset 0). No blur as long as a fixed or sticky bar,
+     full width, more than 10 px high and of a plain colour, holds the top edge: .sc-edge (index.html) and the top bar;
+   - older icon: the page is drawn under the clock and the blur always stays. Everything starts below it.
+   0 in a browser tab, on a computer and in landscape. */
 :root { --sc-safe-top: min(env(safe-area-inset-top, 0px) * 1.25, env(safe-area-inset-top, 0px) + 14px); --sc-safe-bottom: calc(env(safe-area-inset-bottom, 0px) * 0.6); }
 html { background: var(--sc-topbar); }
 html.dark { color-scheme: dark; }
-/* strip behind the clock: the pages that scroll (login, role choice) pass under it; it fades out, without an edge */
-body::before {
-  content: ""; position: fixed; inset: 0 0 auto; height: calc(var(--sc-safe-top) * 1.1); z-index: 65;
-  background: linear-gradient(var(--sc-topbar) 60%, transparent); pointer-events: none;
+/* the plain bar of the top edge: the pages that scroll (login, role choice) pass under it; it fades out, without an edge */
+.sc-edge { position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 65; background-color: var(--sc-topbar); }
+.sc-edge::after {
+  content: ""; position: absolute; inset: 100% 0 auto; height: calc((var(--sc-safe-top) - env(safe-area-inset-top, 0px)) * 0.8);
+  background: linear-gradient(var(--sc-topbar), transparent); pointer-events: none;
+}
+@supports (-webkit-touch-callout: none) { /* iPhone and iPad only */
+  @media (display-mode: standalone) {
+    :root { --sc-safe-top: max(env(safe-area-inset-top, 0px) + min(env(safe-area-inset-top, 0px) * 0.25, 14px), 6px); }
+    .sc-edge { height: max(env(safe-area-inset-top, 0px), 12px); }
+    .sc-edge::after { height: max((var(--sc-safe-top) - env(safe-area-inset-top, 0px)) * 0.8, 4px); }
+    @supports (animation-timeline: scroll()) { /* iOS 26 and later: the versions that blur */
+      :root { --sc-safe-top: max(env(safe-area-inset-top, 0px) + min(env(safe-area-inset-top, 0px) * 2, 38px), 6px); }
+    }
+  }
 }
 /* date and time boxes: iOS gives them its own size, wider than their column (they overlapped the next box) */
 input[type="date"], input[type="time"] { min-width: 0; max-width: 100%; }
@@ -266,6 +278,9 @@ input[type="date"], input[type="time"] { min-width: 0; max-width: 100%; }
   font-style: normal; font-size: 10.5px; font-weight: 800; letter-spacing: 0; color: #FFFFFF;
 }
 .atc-tag.atc-tag-off { visibility: hidden; }
+/* approach: its ceiling under its name */
+.atc-tag.atc-tag-fl { display: grid; grid-template-columns: auto auto; column-gap: 5px; row-gap: 1px; align-content: center; height: 31px; }
+.atc-tag em { grid-column: 1 / -1; font-style: normal; font-size: 10px; font-weight: 600; line-height: 11px; color: #7DD3FC; letter-spacing: 0.03em; }
 .leaflet-gl-layer { z-index: 1; }
 
 /* replay: the aircraft is moved many times per second, it turns at once (the gliding between two positions is in RadarMap) */
@@ -419,3 +434,13 @@ html[data-theme="paques"] [data-testid="sidebar"] a[aria-current="page"]::before
 }
 }
 .place-ghost { pointer-events: none; }
+/* place proposed by the controller, waiting for the pilot */
+.move-ghost { pointer-events: none; }
+.move-ghost > span { position: absolute; left: 50%; top: 100%; transform: translateX(-50%); margin-top: 3px; white-space: nowrap; border-radius: 4px; border: 1px dashed #fbbf24; background: rgb(3 7 18 / 0.88); padding: 2px 6px; font-size: 11px; font-weight: 600; line-height: 1.3; color: #fde68a; }
+
+/* a step waits for the pilot (PilotAlert): messages above its banner, never on its button */
+[data-sonner-toaster][data-y-position="bottom"] { translate: 0 calc(-1 * var(--sc-alert-h, 0px)); transition: translate 0.2s; }
+
+/* computer: the page is attached to the edges of the window. Safari does not compute 100dvh again when its own « install the
+   app » strip is closed: the page kept its old height, with an empty band at the bottom. Phones and tablets keep 100dvh. */
+@media (hover: hover) and (pointer: fine) { .sc-shell { position: absolute; inset: 0; height: auto; } }

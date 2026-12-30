@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { motion } from "motion/react";
-import { ChevronDown, Crosshair, Flag, Gauge, Headset, MapPin, Navigation, TrendingUp, X } from "lucide-react";
+import { ArrowRightLeft, BellRing, ChevronDown, Crosshair, Flag, Gauge, MapPin, Navigation, TrendingUp, X } from "lucide-react";
 import AtcControls from "@/components/AtcControls";
 import DeleteButton from "@/components/DeleteButton";
 import EventTimeline from "@/components/EventTimeline";
@@ -12,7 +12,10 @@ import ProfileMarkers from "@/components/ProfileMarkers";
 import NavPanel, { VectorStatus } from "@/components/NavPanel";
 import RouteTab from "@/components/RouteTab";
 import TaxiTab from "@/components/TaxiTab";
+import { CallPilot } from "@/components/PilotNotices";
+import { CeilingAsk, CeilingJoin, TransferCard } from "@/components/Transfer";
 import StillHere from "@/components/StillHere";
+import { ReplayLink } from "@/lib/replay";
 import ReportPilot, { ReportController } from "@/components/ReportPilot";
 import { Money } from "@/components/Style";
 import { Button } from "@/components/ui/button";
@@ -87,22 +90,17 @@ export default function FlightPanel({
         {f.company && !f.company.pay && f.company.controlled_min != null && f.phase !== "termine" && (
           <p className="flex items-center justify-between gap-3 rounded-md bg-secondary/60 px-2.5 py-1.5 text-xs text-muted-foreground" data-testid="flight-controlled"><span>{tr("Temps avec un contrôleur, payé quand le vol est terminé")}</span><span className="shrink-0 font-mono font-semibold text-foreground">{tr("{0} min", [f.company.controlled_min])}</span></p>
         )}
-        {f.is_owner && f.phase === "parking" && !f.returned_to_stand && (
+        {f.skipped && (
+          <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-200" data-testid="flight-skipped">{tr("Ce vol ne compte pas : moins de la moitié du temps prévu a été volée. Il reste dans l'historique, sans heures ni badges.")}</p>
+        )}
+        {f.is_owner && f.phase === "parking" && !f.returned_to_stand && !f.skipped && (
           <p className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-2 text-xs text-sky-100" data-testid="flight-finish-hint">{tr("Touchez « Terminer le vol » : c'est là que vos heures sont comptées.")}</p>
         )}
         <div className="flex items-center justify-between gap-2">
-          <Link to={`/pilotes/${f.pilot_id}`} className="text-sm text-muted-foreground hover:text-[color:var(--sc-accent)]" data-testid="selected-pilot-link">{tr("Pilote :")}{" "}<span className="font-semibold text-foreground underline-offset-2 hover:underline">{f.pilot_name}</span>
+          <Link to={`/pilotes/${f.pilot_id}`} title={f.pilot_name} className="min-w-0 flex-1 truncate text-sm text-muted-foreground hover:text-[color:var(--sc-accent)]" data-testid="selected-pilot-link">{tr("Pilote :")}{" "}<span className="font-semibold text-foreground underline-offset-2 hover:underline">{f.pilot_name}</span>
           </Link>
-          <div className="flex items-center gap-1.5">
-            <span
-              className={cn(
-                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold",
-                f.controller_callsign ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300" : "border-border text-muted-foreground",
-              )}
-              data-testid="selected-controller"
-            >
-              <Headset className="h-3 w-3" /> {f.controller_callsign ?? tr("Non contrôlé")}
-            </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {f.phase !== "preparation" && <ReplayLink flightId={f.id} label />}
             {onClose && (
               <button onClick={onClose} className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground" title={tr("Fermer")} data-testid="close-flight-panel">
                 <X className="h-4 w-4" />
@@ -163,6 +161,22 @@ export default function FlightPanel({
             <Card icon={Gauge} title={tr("Phase du vol")} testId="card-phase">
               <FlightActions flight={f} ed={ed} part="main" />
             </Card>
+            {f.can_call && (
+              <Card icon={BellRing} title={tr("Appeler le pilote")} testId="card-call-pilot">
+                <CallPilot flight={f} />
+              </Card>
+            )}
+            {(!!f.transfer_to?.length || f.can_take_back || f.ceiling_ask) && (
+              <Card icon={ArrowRightLeft} title={tr("Transfert du vol")} testId="card-transfer">
+                <CeilingAsk flight={f} />
+                {(!!f.transfer_to?.length || f.can_take_back) && <TransferCard flight={f} />}
+              </Card>
+            )}
+            {!!f.ceiling_join?.length && (
+              <Card icon={ArrowRightLeft} title={tr("Rejoindre une approche")} testId="card-ceiling-join">
+                <CeilingJoin flight={f} />
+              </Card>
+            )}
             <ReportPilot flight={f} />
             <ReportController flight={f} />
             {((f.can_nudge || f.pilot_fix) && !!f.position.track && f.position.total_nm > 0 || f.can_control) && (

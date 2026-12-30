@@ -1,23 +1,23 @@
 """Closing a frequency too early: the controller is warned first, then reported automatically if they close anyway.
 
 A frequency stays open at least 30 minutes, or 1 hour as soon as one aircraft has been under its control (their own flight
-does not count). Only the controller's own closing (« Fermer », or logging out) is concerned: not a lost connection, nor a
+does not count). The controller's own closing (« Fermer », or logging out) is concerned, and a lost connection when they do
+not open the same frequency again within 15 min (else closing the page would be enough to avoid the report). Not concerned: a
 closing by the staff, by the bot or by a takeover, which goes on with the time and the traffic already counted.
 Administrators are not concerned: no warning, no report."""
 
 from datetime import datetime, timedelta
 
+from lib import auto_reports
 from lib.control import online_positions, responsible
 from lib.db import db, world
 from lib.discord_roles import access_of
 from lib.engine import ACTIVE, aware, utcnow
-from lib.events import log_event
 
 MIN_ALONE = 30  # minutes
 MIN_TRAFFIC = 60
 BACK_WITHIN = timedelta(minutes=15)  # same frequency reopened after a lost connection: its time goes on
 CATEGORY = "fermeture_anticipee"
-AUTHOR = "SkyRadar"
 
 
 async def _traffic(doc: dict, now: datetime) -> list[str]:
@@ -47,30 +47,49 @@ async def early(doc: dict, user: dict, now: datetime | None = None) -> dict | No
     return {"callsign": doc["callsign"], "since": since, "minutes": max(0, minutes), "required": required, "traffic": traffic[:12]}
 
 
-async def report(doc: dict, e: dict, user: dict) -> None:
-    """The automatic report, for the Responsable ATC and the administrators. The controller sees it too. Once per frequency."""
-    now = utcnow()
+async def report(doc_id: str, e: dict, user: dict, lost_at: datetime | None = None) -> None:
+    """The automatic report, once per frequency. `lost_at`: last sign of life of a controller who did not come back."""
     why = f"{len(e['traffic'])} avion(s) sous son contrôle : {', '.join(e['traffic'])}" if e["traffic"] else "aucun trafic"
-    text = f"{e['callsign']} fermée après {e['minutes']} min au lieu de {e['required']} min ({why})."
-    res = await db.reports.update_one({"id": f"auto-{doc['id']}"}, {"$setOnInsert": {
-        "kind": "atc", "flight_id": None, "callsign": e["callsign"], "author_id": None, "author_name": AUTHOR,
-        "target_id": user["id"], "target_name": user["display_name"], "category": CATEGORY, "comment": text,
-        "auto": {**e, "closed_at": now}, "status": "open", "created_at": now, "closed_at": None, "closed_by": None,
-        "close_comment": None}}, upsert=True)
-    if res.upserted_id is not None:
-        await log_event("signalement", "Signalement automatique : fréquence fermée trop tôt", None, None,
-                        f"{user['display_name']} — {text}")
+    text = (f"{e['callsign']} fermée automatiquement pour inactivité de l'ATC (aucune activité pendant 10 min), après {e['minutes']} min "
+            f"au lieu de {e['required']} min ({why}). Pas rouverte dans les 15 minutes."
+            if lost_at else f"{e['callsign']} fermée après {e['minutes']} min au lieu de {e['required']} min ({why}).")
+    made = await auto_reports.create(doc_id, user, CATEGORY, text, {**e, "closed_at": lost_at or utcnow(), "lost": bool(lost_at)}, e["callsign"])
+    await auto_reports.alert([made] if made else [])
 
 
-def lost(doc: dict, at: datetime) -> dict:
-    """Kept on the member when their connection drops, see `resume`."""
-    return {"callsign": doc["callsign"], "since": doc.get("since") or doc["opened_at"], "traffic": doc.get("traffic") or [], "at": at}
+async def lost(doc: dict, at: datetime, end: datetime, excused: bool) -> dict:
+    """Kept on the member when their connection drops, see `resume` and `sweep`. `end`: their last sign of life; `excused`: the
+    site itself was down. `early` is what will be reported if they do not come back in time."""
+    user = None if excused else await db.users.find_one({"id": doc["user_id"]}, {"_id": 0})
+    e = await early(doc, user, end) if user else None
+    return {"early": {"id": doc["id"], "end": end, **e} if e else None,
+            "callsign": doc["callsign"], "since": doc.get("since") or doc["opened_at"], "traffic": doc.get("traffic") or [],
+            "mine": doc.get("mine") or doc["opened_at"], "at": at}
 
 
 async def resume(user_id: str, callsign: str, now: datetime) -> dict:
-    """Fields of a frequency that opens: those of the same frequency when it comes back after a lost connection."""
+    """Fields of a frequency that opens: those of the same frequency when it comes back after a lost connection.
+    `mine`: since when THIS controller holds it (sessions, lib/atc_levels); `since` also counts whoever held it before."""
     u = await db.users.find_one_and_update({"id": user_id}, {"$unset": {"atc_lost": ""}}, {"_id": 0, "atc_lost": 1})
     old = (u or {}).get("atc_lost")
     if old and old["callsign"] == callsign and now - aware(old["at"]) <= BACK_WITHIN:
-        return {"since": old["since"], "traffic": old["traffic"]}
-    return {"since": now, "traffic": []}
+        return {"since": old["since"], "traffic": old["traffic"], "mine": old.get("mine") or old["since"]}
+    if old:
+        await _not_back(user_id, old)  # another frequency, or too late
+    return {"since": now, "traffic": [], "mine": now}
+
+
+async def _not_back(user_id: str, old: dict) -> None:
+    e = dict(old.get("early") or {})
+    user = await db.users.find_one({"id": user_id}, {"_id": 0}) if e else None
+    if user:
+        doc_id, end = e.pop("id"), aware(e.pop("end"))
+        await report(doc_id, e, user, end)
+
+
+async def sweep(now: datetime) -> None:
+    """Background (engine tick): the controllers who lost their frequency too early and did not come back in time."""
+    while u := await db.users.find_one_and_update(
+            {"atc_lost.early.id": {"$exists": True}, "atc_lost.at": {"$lt": now - BACK_WITHIN}},
+            {"$set": {"atc_lost.early": None, "atc_lost.reported": True}}, {"_id": 0, "id": 1, "atc_lost": 1}):
+        await _not_back(u["id"], u["atc_lost"])

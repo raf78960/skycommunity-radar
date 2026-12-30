@@ -12,11 +12,13 @@ from lib.security import security_settings
 from lib.discord_roles import access_fields, access_of, has_any_access, held_roles
 from lib.events import log_event
 from lib.conflicts import ensure_not_controlling
-from lib.control import Ctx, ctx_for
+from lib import ceilings, pilot_notice, transfer
+from lib.control import Ctx, ctx_for, pilot_entry, transfer_options
 from lib.engine import abandon_at, REJECT_WINDOW_S, ACTIONS, ACTIVE, step_for, TAXI_PHASES, aware, holding_info, vector_info, route_speed_kt, VECTOR_PHASES, allowed_actions, compute_position, procedures, rebase, snap_distance, utcnow
 from lib.runways import change_runways, find as find_runway, runway_idents
-from lib.engine import resume_point, PILOT_CONFIRMS, pilot_may, pilot_fix_info, confirm_block, controller_may_confirm_at, pilot_moves_left
-from lib.tracks import can_replay
+from routers.moves import pending_view
+from lib.engine import RUNWAY_STEPS, direct_limit, backtrack_useful, runway_step, resume_point, PILOT_CONFIRMS, pilot_may, pilot_fix_info, confirm_block, controller_may_confirm_at, pilot_moves_left
+from lib.hours import skipped
 from models.schemas import Access, FlightDetail, FlightSummary, Position, TaxiRoute, UserOut
 
 
@@ -81,7 +83,10 @@ def atc_move_view(f: dict, user: dict, r: dict | None, now: datetime) -> dict | 
     pilot = f["pilot_id"] == user["id"] and (user["role"] in ("pilote", "formation_pilote") or m["user_id"] != user["id"])
     if not pilot and user["id"] != m["user_id"] and not (r and r["user_id"] == user["id"]):
         return None
-    return {**{k: m[k] for k in ("id", "by", "answer")}, "at": aware(m["at"]), "mine": pilot, "ask": pilot and m["answer"] is None}
+    pending = None
+    if m.get("pending") and not m["answer"] and not (pending := pending_view(f, m, now)):
+        return None
+    return {**{k: m[k] for k in ("id", "by", "answer")}, "at": aware(m["at"]), "pending": pending, "mine": pilot, "ask": pilot and m["answer"] is None}
 
 
 def summary(f: dict, now: datetime, ctx: Ctx | None = None) -> FlightSummary:
@@ -103,6 +108,10 @@ def summary(f: dict, now: datetime, ctx: Ctx | None = None) -> FlightSummary:
         pilot_fixed={"at": aware(f["pilot_fix"]["at"]), "nm": f["pilot_fix"]["nm"]}
         if r and f.get("pilot_fix") and r["user_id"] == ctx.user["id"] and f["pilot_id"] != ctx.user["id"] else None,
         atc_move=atc_move_view(f, ctx.user, r, now) if ctx else None,
+        handoff=transfer.reminder(f, ctx.positions, r, now) if r and r["user_id"] == ctx.user["id"] and ctx.is_controller else None,
+        ceiling_ask=transfer.ask_state(f, ctx.user["id"], ctx.positions, r) if ctx and ctx.is_controller else None,
+        call=pilot_notice.call_view(f, now) if ctx and ctx.is_controller and f["pilot_id"] != ctx.user["id"] and (ctx.is_admin or (r and r["user_id"] == ctx.user["id"])) else None,
+        transferred=transfer.last(f, ctx.positions, ctx.user, r, now) if ctx else None,
         **{k: v for k, v in plan_info(f).items() if k in ("dep_rwy", "arr_rwy")},
     )
 
@@ -173,6 +182,7 @@ def apply_runway_change(f: dict, dep_rwy: str | None, arr_rwy: str | None, now: 
         meta["dep_rwy"] = dep_rwy
         meta["atc_changed"] = ",".join(sorted(set(filter(None, str(meta.get("atc_changed") or "").split(","))) | {"dep_rwy"}))
         strip.pop("dep_rwy", None)
+        f["runway_plan"] = None  # given for the other runway
         if f.get("taxi_out") and phase in ("preparation", "repoussage"):
             f["taxi_out"], f["holding_point"] = None, None
             notes.append("roulage de départ effacé : à refaire vers la nouvelle piste")
@@ -245,14 +255,25 @@ def flight_actions(f: dict, user: dict, owner: bool, may_act: bool, r: dict | No
             if a["code"] in PILOT_CONFIRMS:
                 if a["code"] == "repoussage" and not f.get("push_plan"):
                     continue  # « Donner le repoussage » is shown instead
+                if _runway_hidden(f, a["code"]):
+                    continue  # same thing: the choice of the controller is shown instead
                 a["for_pilot"] = True
                 a["blocked"], a["wait_until"] = controller_block(f, a["code"], now)
             out.append(a)
         return out
     if owner and r and user["role"] in ("pilote", "formation_pilote"):
         return [{**a, "blocked": confirm_block(f, a["code"], now) if a["code"] in PILOT_CONFIRMS else a["blocked"]}
-                for a in allowed_actions(f, user["role"], owner, True) if pilot_may(f, a["code"])]
+                for a in allowed_actions(f, user["role"], owner, True) if pilot_may(f, a["code"])
+                # pushback given, not started: the taxi comes after it (« Roulage pas encore saisi » next to it was
+                # read as « the controller did not give the pushback »)
+                and not (a["code"] == "roulage" and f["phase"] == "preparation" and f.get("push_plan"))
+                and not _runway_hidden(f, a["code"])]
     return []
+
+
+def _runway_hidden(f: dict, code: str) -> bool:
+    """Controlled flight: only the line-up or take-off chosen by the controller is offered."""
+    return code in RUNWAY_STEPS and f["phase"] in ("point_attente", "alignement") and not f.get("takeoff_cleared") and code != runway_step(f)
 
 
 def _company(f: dict, owner: bool, user: dict) -> dict | None:
@@ -287,12 +308,25 @@ def detail(f: dict, user: dict, now: datetime, ctx: Ctx) -> FlightDetail:
     arr_gate = active and (ctx.can_gate(f, "arr") if user["role"] not in ("pilote", "formation_pilote") else owner and not r)
     acts = flight_actions(f, user, owner, may_act, r, now)
     wait_pilot = may_act and pilot_confirms_first(f, user, r)
+    may_give = active and may_act and r and ctx.is_controller and transfer.airborne(f)
     return FlightDetail(
+        transfer_to=[{"callsign": p["callsign"], "type": p["type"], "frequency": p["frequency"]} if p else
+                     {"callsign": None, "type": None, "frequency": None} for p in transfer_options(f, ctx.positions, r, now)] if may_give else [],
+        direct_max=direct_limit(f, now) if active and may_act and user["role"] in ("atc", "instructeur", "admin")
+        and f["phase"] in ("en_route", "approche") else None,
+        can_call=active and may_act and ctx.is_controller and f["pilot_id"] != user["id"],
+        pilot_notices=pilot_notice.given(f, now) if active and may_act and ctx.is_controller and f["pilot_id"] != user["id"] else [],
+        ceiling_join=[{"to": p["callsign"], "frequency": p["frequency"], "fl": ceilings.of(p)} for p in pilot_entry(f, ctx.positions, now)]
+        if active and f["pilot_id"] == user["id"] and user["role"] in ("pilote", "formation_pilote", "admin") else [],
+        can_take_back=active and ctx.can_take_back(f),
         controller_name=r["controller"] if r else None, controller_callsign=r["callsign"] if r else None,
         # training: the trainer is both; each side must look exactly like what a real pilot or a real controller sees
         is_controller=controls and user["role"] != "formation_pilote", sid=sid, star=star,
         approach_note=f.get("approach_note"), pushback_dir=f.get("pushback_dir"), pushback_to=f.get("pushback_to"),
         push_plan={k: f["push_plan"][k] for k in ("dir", "to")} if f.get("push_plan") and f["phase"] == "preparation" else None,
+        runway_plan=f.get("runway_plan") if r and f["phase"] in ("point_attente", "alignement") else None,
+        can_give_runway=active and wait_pilot and (f["phase"] == "point_attente" or (f["phase"] == "alignement" and not f.get("takeoff_cleared"))),
+        can_backtrack=f["phase"] == "point_attente" and backtrack_useful(f),
         can_give_push=active and wait_pilot and f["phase"] == "preparation", can_nudge=active and may_act,
         pilot_fix=pilot_fix_info(f, now) if owner and r and user["role"] in ("pilote", "formation_pilote")
         and f["phase"] in ("en_route", "approche") else None,
@@ -343,7 +377,7 @@ def detail(f: dict, user: dict, now: datetime, ctx: Ctx) -> FlightDetail:
         dep_name=meta.get("dep_name") or f["route"][0].get("name"), arr_name=meta.get("arr_name") or f["route"][-1].get("name"),
         dep_rwy=pi["dep_rwy"], arr_rwy=pi["arr_rwy"],
         has_pdf=bool(meta.get("pdf_url")),
-        can_replay=can_replay(user, f),
+        skipped=owner and f["phase"] in ("parking", "termine") and not f.get("returned_to_stand") and skipped(f),
     )
 
 

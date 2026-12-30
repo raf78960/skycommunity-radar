@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from lib.auth import blocked_reason, clear_session, revoke_request_tokens, current_user, effective_role, set_session
-from lib.conflicts import open_positions_of, PHONE_ATC_MSG, ensure_not_controlling, ensure_not_flying, ensure_not_phone, is_phone, mode_lock
+from lib.conflicts import open_positions_of, PHONE_ATC_MSG, PHONE_TRAINING_MSG, ensure_not_controlling, ensure_not_flying, ensure_not_phone, is_phone, mode_lock
 from lib.db import db, set_world
 from lib.training import TRAINING_ROLES, is_training, leave_training
 from lib import discord_roles
@@ -26,7 +26,7 @@ RESERVED_NAMES = {"admin", "administrateur", "administrator", "staff", "modérat
 class TestLoginIn(BaseModel):
     discord_id: str = Field(pattern=r"^[0-9]{5,25}$")
     display_name: str = Field(min_length=2, max_length=40, pattern=r"^[^<>]+$")
-    roles: list[Literal["pilote", "atc", "atc_lead", "pilot_lead", "admin", "ceo", "instructor_atc", "instructor_pilot"]] = []
+    roles: list[Literal["pilote", "atc", "atc_lead", "pilot_lead", "admin", "ceo", "instructor_atc", "instructor_pilot", "partner"]] = []
 
 
 def test_login_enabled() -> bool:
@@ -43,7 +43,8 @@ async def test_login(body: TestLoginIn, response: Response, request: Request):
         raise HTTPException(404, "Not Found")
     role_ids = {"pilote": ROLE_PILOTE, "atc": ROLE_ATC, "atc_lead": ROLE_ATC_LEAD, "admin": ROLE_ADMIN,
                 "pilot_lead": discord_roles.ROLE_PILOT_LEAD, "ceo": discord_roles.ROLE_CEO,
-                "instructor_atc": discord_roles.ROLE_INSTRUCTOR_ATC, "instructor_pilot": discord_roles.ROLE_INSTRUCTOR_PILOT}
+                "instructor_atc": discord_roles.ROLE_INSTRUCTOR_ATC, "instructor_pilot": discord_roles.ROLE_INSTRUCTOR_PILOT,
+                "partner": discord_roles.ROLE_PARTNER}
     user = await upsert_discord_user(body.discord_id, {"display_name": body.display_name,
                                                        "discord_username": body.display_name},
                                      [role_ids[r] for r in body.roles])
@@ -80,8 +81,7 @@ async def choose_mode(body: ModeIn, response: Response, request: Request, user: 
             raise HTTPException(403, "La Formation ATC nécessite le rôle Instructeur ATC sur le serveur Discord SkyCommunity."
                                 if body.mode == "instructeur" else
                                 "La Formation Pilote nécessite le rôle Instructeur Pilote sur le serveur Discord SkyCommunity.")
-        if body.mode == "instructeur":
-            ensure_not_phone(request)
+        ensure_not_phone(request, PHONE_TRAINING_MSG)
         pos = await open_positions_of(user["id"])
         if pos:  # nobody would answer the real pilots any more
             raise HTTPException(409, "Fermez d'abord votre fréquence réelle (" + ", ".join(p["callsign"] for p in pos)
@@ -143,7 +143,7 @@ async def logout(response: Response, request: Request):
         short = [(d, e) for d in docs if (e := await early_close.early(d, u))]  # the site warns before logging out
         await close_positions(docs, "fermeture", u)  # freed at once, handover to the position below
         for d, e in short:
-            await early_close.report(d, e, u)
+            await early_close.report(d["id"], e, u)
         await leave_training(u["id"])  # espace de formation : simple nettoyage
     except HTTPException:
         pass

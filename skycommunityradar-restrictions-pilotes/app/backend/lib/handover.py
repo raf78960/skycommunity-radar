@@ -6,6 +6,8 @@ gets a blocking notice « Reprendre maintenant »; without an answer the takeove
 """
 
 import json
+import os
+import time
 import uuid
 from datetime import timedelta
 from functools import lru_cache
@@ -17,9 +19,12 @@ from lib.db import db
 from lib.engine import aware, utcnow
 from lib.events import log_event
 from lib.hours import add_atc_time
-from lib import discord_bot_client, early_close
+from lib import atc_levels, atc_week, discord_bot_client, early_close
 
 HANDOVER_S = 120
+# after a restart of the site nobody has been able to give a sign of life: the open pages get this time to come back
+RESTART_S = float(os.environ.get("ATC_RESTART_SECONDS", "120"))
+_started, _started_at = time.monotonic(), utcnow()
 FREQ_FILE = Path(__file__).resolve().parent.parent / "data" / "frequencies.json"
 
 
@@ -32,7 +37,14 @@ def _freqs() -> dict[str, dict[str, str]]:
 
 
 async def preset_frequency(icao: str, position: str) -> tuple[str | None, str | None]:
-    """(frequency, source): OurAirports data first, then a frequency already entered by a controller."""
+    """(frequency, source): the number corrected by an administrator first, then the OurAirports data, then a frequency
+    already entered by a controller."""
+    if d := await db.frequency_fixes.find_one({"key": f"{icao.upper()}_{position}"}, {"_id": 0}):
+        return d["frequency"], "admin"
+    return await original_frequency(icao, position)
+
+
+async def original_frequency(icao: str, position: str) -> tuple[str | None, str | None]:
     f = _freqs().get(icao.upper(), {}).get(position)
     if f:
         return f, "ourairports"
@@ -42,7 +54,7 @@ async def preset_frequency(icao: str, position: str) -> tuple[str | None, str | 
 
 async def remember_frequency(icao: str, position: str, frequency: str, user: dict) -> None:
     """A manually entered frequency is kept for the next openings (only when no published one exists)."""
-    if _freqs().get(icao.upper(), {}).get(position):
+    if _freqs().get(icao.upper(), {}).get(position) or await db.frequency_fixes.find_one({"key": f"{icao.upper()}_{position}"}, {"_id": 1}):
         return
     await db.frequencies.update_one({"key": f"{icao.upper()}_{position}"},
                                     {"$set": {"key": f"{icao.upper()}_{position}", "frequency": frequency,
@@ -63,15 +75,26 @@ async def close_positions(docs: list[dict], reason: str, actor: dict | None) -> 
         res = await db.atc_positions.delete_one({"id": d["id"]})
         if not res.deleted_count:
             continue  # already closed by a concurrent request
+        # opened by itself at the time of a pre-opening, and its controller never came: no activity, no session, no report
+        absent = reason == "connexion" and bool(d.get("auto")) and aware(d["last_seen"]) <= aware(d["opened_at"])
         # activity on the network (lib/activity): the controller was on position until now
-        await db.users.update_one({"id": d["user_id"]}, {"$set": {"atc_last_active": min(now, aware(d["last_seen"]) or now)}})
+        if not absent:
+            await db.users.update_one({"id": d["user_id"]}, {"$set": {"atc_last_active": min(now, aware(d["last_seen"]) or now)}})
         # hours of control: from the opening to the closing (connection lost: until the last sign of life)
-        await add_atc_time(d["user_id"], d["opened_at"], min(now, aware(d["last_seen"]) or now) if reason == "connexion" else now)
-        if reason == "connexion":
-            await db.users.update_one({"id": d["user_id"]}, {"$set": {"atc_lost": early_close.lost(d, now)}})
+        end = min(now, aware(d["last_seen"]) or now) if reason == "connexion" else now
+        if not absent:
+            await add_atc_time(d["user_id"], d["opened_at"], end)
+            await atc_levels.add_session(d, end)
+            await atc_week.opened(d, end)
+        else:
+            await db.preopenings.update_one({"user_id": d["user_id"], "callsign": d["callsign"], "status": "ouverte", "opened_at": d["opened_at"]},
+                                            {"$set": {"status": "expiree"}})
+        if reason == "connexion" and not absent:
+            await db.users.update_one({"id": d["user_id"]}, {"$set": {"atc_lost": await early_close.lost(d, now, end, bool(RESTART_S) and end < _started_at)}})
         who = actor or {"id": d["user_id"], "display_name": d["controller"], "role": "atc"}
         label = ("Fermeture de position ATC" if reason == "fermeture"
                  else "Position ATC fermée (relève : le contrôleur passe sur la position reprise)" if reason == "releve"
+                 else "Position ATC fermée : contrôleur absent à l'heure de sa pré-ouverture" if absent
                  else "Position ATC libérée (connexion perdue)")
         await log_event("atc", label, who, None, d["callsign"])
         await db.atc_handovers.delete_many({"to_position_id": d["id"]})  # it can no longer take anything over
@@ -166,7 +189,7 @@ async def accept_handover(h: dict, automatic: bool) -> dict | None:
            "radius_nm": {"APP": 30.0, "TWR": 8.0, "GND": 3.0}.get(h["position"], 0.0), "fir_id": None,
            "tracon_id": tracon_id_for(h["airport"]) if h["position"] == "APP" else None,
            "languages": holder.get("languages"), "opened_at": now, "last_seen": now,
-           "since": holder.get("since") or holder["opened_at"], "traffic": holder.get("traffic") or []}
+           "since": holder.get("since") or holder["opened_at"], "traffic": holder.get("traffic") or [], "mine": now}
     u = await db.users.find_one({"id": holder["user_id"]}, {"_id": 0, "id": 1, "display_name": 1, "discord_id": 1})
     actor = {"id": holder["user_id"], "display_name": holder["controller"], "role": "atc",
              "discord_id": (u or {}).get("discord_id")}
@@ -192,8 +215,9 @@ async def process(now=None) -> None:
     now = now or utcnow()
     stale = await db.atc_positions.find({"last_seen": {"$lt": now - timedelta(seconds=ONLINE_S)}},
                                         {"_id": 0}).to_list(200)
-    if stale:
+    if stale and time.monotonic() - _started >= RESTART_S:
         await close_positions(stale, "connexion", None)
+    await early_close.sweep(now)
     due = await db.atc_handovers.find({"deadline": {"$lte": now}}, {"_id": 0}).to_list(100)
     for h in sorted(due, key=handover_rank):  # highest position first (APP before TWR before GND)
         await accept_handover(h, automatic=True)

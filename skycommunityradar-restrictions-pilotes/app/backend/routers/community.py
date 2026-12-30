@@ -8,17 +8,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
 
-from lib import atc_levels, badges, companies, meetings, shop
+from lib import atc_levels, atc_week, badges, companies, meetings, planning_order, shop
 from lib.auth import is_creator, require
 from lib.db import db, set_world, world
 from lib.discord_roles import access_of, held_roles
 from lib.engine import aware, utcnow
-from lib.hours import PROJECTION as HOURS_PROJECTION, counted_hours, finished, running_atc
+from lib.hours import PROJECTION as HOURS_PROJECTION, counted_hours, counts, running_atc
 from lib.events import log_event
 from models.schemas import (HistoryEntry, Interaction, PublicProfile, PublicReview, Review, ReviewDecisionIn,
                             ReviewIn)
 from routers.common import avatar_url
-from lib.tracks import is_staff
 
 router = APIRouter(tags=["community"])
 REVIEW_WINDOW = timedelta(hours=24)  # after the end of the flight, while it is still fresh in mind
@@ -184,7 +183,7 @@ async def public_profile(user_id: str, user: dict = Depends(require("flight:read
         id=u["id"], display_name=u["display_name"], avatar_url=avatar_url(u), discord_username=u.get("discord_username"),
         atc_allowed=bool(u.get("atc_allowed")), atc_flights=len(controlled), level=level_for(hours),
         stars=min(5, int(hours // 10)), pilot_hours=round(hours, 1), atc_hours=round(atc_hours, 1),
-        flights=sum(map(finished, flights)),
+        flights=sum(map(counts, flights)),
         flights_cancelled=sum(1 for f in flights if f["phase"] == "annule"), rating=rating, reviews_count=count,
         reviews=[PublicReview(id=r["id"], author_name=r["author_name"], callsign=r["callsign"], target_role=r["target_role"],
                               rating=r["rating"], comment=r["comment"], created_at=aware(r["created_at"])) for r in reviews],
@@ -202,9 +201,7 @@ async def public_profile(user_id: str, user: dict = Depends(require("flight:read
 @router.get("/users/{user_id}/flights", response_model=list[HistoryEntry])
 async def user_flights(user_id: str, user: dict = Depends(require("flight:read"))):
     set_world(None)
-    """Flights of one member, for the replay: the member himself, the responsables and the administrators."""
-    if user_id != user["id"] and not is_staff(user):
-        raise HTTPException(403, "Réservé au membre lui-même, aux responsables et aux administrateurs.")
+    """Flights of one member with their replay, open to every member."""
     docs = await db.flights.find({"pilot_id": user_id}, {"_id": 0, "route": 0, "taxi_out": 0, "taxi_in": 0}) \
         .sort("created_at", -1).to_list(100)
     out = []
@@ -302,12 +299,16 @@ async def my_notifications(user: dict = Depends(require("flight:read"))):
     if world() is None:  # rien de réel dans l'espace de formation
         items += badges.notifications(user)
         async for f in db.flights.find({"pilot_id": user["id"], "phase": "annule", "abandoned_at": {"$gte": utcnow() - timedelta(days=7)}},
-                                       {"_id": 0, "id": 1, "callsign": 1, "arrival": 1, "abandoned_at": 1}).sort("abandoned_at", -1).limit(5):
+                                       {"_id": 0, "id": 1, "callsign": 1, "departure": 1, "arrival": 1, "abandoned_at": 1, "abandoned_dep": 1}).sort("abandoned_at", -1).limit(5):
             items.append({"id": f"abandoned-{f['id']}", "kind": "cancelled", "title": f"Vol {f['callsign']} annulé",
-                          "body": f"Vous vous êtes posé à {f['arrival']} sans terminer votre vol. Sans mouvement pendant 20 minutes, il a été annulé.",
+                          "body": f"Votre vol est resté 1 heure au départ de {f['departure']} sans aucune action, il a été annulé." if f.get("abandoned_dep")
+                          else f"Vous vous êtes posé à {f['arrival']} sans terminer votre vol. Sans mouvement pendant 20 minutes, il a été annulé.",
                           "at": f["abandoned_at"], "href": f"/flights/{f['id']}"})
         items += await companies.notifications(user)
         items += await meetings.notifications(user)
+        items += await atc_levels.notifications(user)
+        items += await atc_week.notifications(user)
+        items += await planning_order.notifications(user)
     # signalements : reçus, clôturés (avec le mot de clôture), à traiter pour les responsables
     from routers.reports import report_notifications
     items += await report_notifications(user)

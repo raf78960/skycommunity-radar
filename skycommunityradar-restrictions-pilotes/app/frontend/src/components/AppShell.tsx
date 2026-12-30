@@ -8,6 +8,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { motion } from "motion/react";
 import HandoverNotice from "@/components/HandoverNotice";
+import StayOnline from "@/components/StayOnline";
+import PilotAlert from "@/components/PilotAlert";
+import { TransferAlert, TransferNews } from "@/components/Transfer";
 import { CircleX, Award, Bell, Building2, Megaphone, LogOut, Radar, RadioTower, Star, X, PlusCircle, History, UserRound, ShieldCheck, Trophy, PanelLeftClose, PanelLeftOpen, Lock, CalendarDays, Activity, AlertTriangle, Heart, Menu, PartyPopper, ShoppingBag } from "lucide-react";
 import { ApiError, apiGet, apiPost, getModeLock } from "@/lib/api";
 import { canTrain, errMsg, useMe } from "@/lib/hooks";
@@ -15,13 +18,14 @@ import { endSession } from "@/lib/session";
 import type { Notif, User } from "@/lib/types";
 import { BadgeParty } from "@/components/Achievements";
 import { cn } from "@/lib/utils";
-import { isPhone, phoneAtcMsg } from "@/lib/device";
+import { isPhone, phoneBlock } from "@/lib/device";
 
 import { labels, locale, tr, trServer } from "@/lib/i18n";
 import { DONATE_URL } from "@/lib/siteConfig";
 import VersionBadge from "@/components/VersionBadge";
 import { ThemeGarland, ThemeHat, ThemeScene, useLogoSrc } from "@/components/ThemeDecor";
 import { ReviewPrompt, reviewKey } from "@/components/Reviews";
+import InstallBar from "@/components/InstallBar";
 import PartnerBar from "@/components/PartnerBar";
 import AtisBanner from "@/components/AtisBanner";
 export const DISCORD_INVITE = "https://discord.gg/xjhTqW3N7d";
@@ -104,11 +108,12 @@ export function ModeSwitch({ user, mode }: { user: User; mode: UiMode }) {
   const pick = async (m: UiMode | TrainMode) => {
     if (busy) return;
     if (m === current) return;
+    const onPhone = phoneBlock(m);
+    if (onPhone) {
+      toast.error(tr(onPhone));
+      return;
+    }
     if (m === "instructeur" || m === "formation_pilote") {
-      if (m === "instructeur" && isPhone()) {
-        toast.error(phoneAtcMsg());
-        return;
-      }
       setBusy(true);
       try {
         const u = await apiPost<User>("/auth/mode", { mode: m });
@@ -122,10 +127,6 @@ export function ModeSwitch({ user, mode }: { user: User; mode: UiMode }) {
       } finally {
         setBusy(false);
       }
-      return;
-    }
-    if (m === "atc" && isPhone()) {
-      toast.error(phoneAtcMsg());
       return;
     }
     if (suspended(m)) {
@@ -194,7 +195,7 @@ export function ModeSwitch({ user, mode }: { user: User; mode: UiMode }) {
             <motion.span layoutId="mode-pill" className="absolute inset-0 -z-10 rounded-md bg-[color:var(--sc-primary)]" transition={{ type: "spring", stiffness: 500, damping: 38 }} />
           )}
           <span className="truncate">{labelOf(m)}</span>
-          {((m === "atc" && !canAtc) || (m === "pilote" && !canPilot)) && <Lock className="h-3 w-3 shrink-0" />}
+          {((m === "atc" && !canAtc) || (m === "pilote" && !canPilot) || phoneBlock(m)) && <Lock className="h-3 w-3 shrink-0" />}
         </button>
       ))}
     </div>
@@ -250,13 +251,13 @@ function LogoutButton() {
 
 
 /** Notifications that open a page, and what the link says. */
-const NOTIF_LINK: Record<string, string> = { review_received: "Voir mes avis", badge: "Voir mes badges", company: "Voir la compagnie", cancelled: "Voir le vol" };
+const NOTIF_LINK: Record<string, string> = { review_received: "Voir mes avis", badge: "Voir mes badges", company: "Voir la compagnie", cancelled: "Voir le vol", planning: "Voir le planning" };
 const notifBody = (it: Notif) => {
   const b = it.badges ?? [];
   return b.length > 1 ? b.map((x) => trServer(x.name)).join(" · ") : b.length ? `${trServer(b[0].name)} — ${trServer(b[0].what)}` : trServer(it.body);
 };
 
-const NOTIF_ICON: Record<string, typeof Bell> = { review: Star, review_received: Star, badge: Award, company: Building2, event: PartyPopper, frequency: RadioTower, announcement: Megaphone, cancelled: CircleX };
+const NOTIF_ICON: Record<string, typeof Bell> = { review: Star, review_received: Star, badge: Award, company: Building2, event: PartyPopper, level: RadioTower, frequency: RadioTower, announcement: Megaphone, cancelled: CircleX, planning: CalendarDays };
 
 /** On arrival on the site, the new notifications (the ones behind the red badge) are shown in large for one minute,
  * then the panel goes away by itself (the timer pauses while the mouse is over it). Once per browser tab. */
@@ -303,7 +304,7 @@ function NotifSplash({ user }: { user: User }) {
             const received = (it.kind === "review_received" || it.kind === "event") && it.href;
             const body = (
               <>
-                <span className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-lg", it.kind === "announcement" ? "bg-amber-500/20 text-amber-300" : it.kind === "review" || it.kind === "review_received" ? "bg-amber-400/15 text-amber-300" : it.kind === "frequency" ? "bg-emerald-500/15 text-emerald-300" : ["event", "badge", "company"].includes(it.kind) ? "bg-[color:var(--sc-primary)]/25 text-[color:var(--sc-accent)]" : "bg-red-500/15 text-red-300")}>
+                <span className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-lg", it.kind === "announcement" ? "bg-amber-500/20 text-amber-300" : it.kind === "review" || it.kind === "review_received" ? "bg-amber-400/15 text-amber-300" : it.kind === "frequency" ? "bg-emerald-500/15 text-emerald-300" : ["event", "badge", "company", "level"].includes(it.kind) ? "bg-[color:var(--sc-primary)]/25 text-[color:var(--sc-accent)]" : "bg-red-500/15 text-red-300")}>
                   <Icon className="h-5 w-5" />
                 </span>
                 <span className="min-w-0 flex-1">
@@ -457,7 +458,7 @@ function NotifBell({ user }: { user: User }) {
 function TopBar({ user }: { user: User | undefined }) {
   const logo = useLogoSrc();
   return (
-    <header className="sc-topbar relative z-[70] flex shrink-0 items-center gap-1 min-[400px]:gap-1.5 border-b border-border pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-[var(--sc-safe-top)] sm:gap-2" data-testid="top-bar">
+    <header className="sc-topbar sticky top-0 z-[70] flex shrink-0 items-center gap-1 min-[400px]:gap-1.5 border-b border-border pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-[var(--sc-safe-top)] sm:gap-2" data-testid="top-bar">
       <Link to="/" className="group flex h-13 shrink-0 items-center gap-2.5 sm:h-16" data-testid="brand-link">
         <span className="relative inline-flex transition-transform duration-300 ease-out group-hover:scale-105">
           <ThemeHat />
@@ -723,12 +724,13 @@ export default function AppShell({ children }: { children: (user: User, mode: Ui
     return <Navigate to="/login" replace state={{ from: loc.pathname + loc.search }} />;
   }
   if (me.data?.role === "aucun") return <Navigate to="/mode" replace state={{ from: loc.pathname + loc.search }} />;
-  // an ATC session on a phone (opened before, or from a link): back to the mode choice, where ATC is locked
-  if ((me.data?.role === "atc" || me.data?.role === "instructeur") && isPhone()) return <Navigate to="/mode" replace />;
+  // an ATC or training session on a phone (opened before, or from a link): back to the mode choice, where it is locked
+  if ((me.data?.role === "atc" || training) && isPhone()) return <Navigate to="/mode" replace />;
   return (
-    <div className="flex h-dvh flex-col overflow-hidden">
+    <div className="sc-shell flex h-dvh flex-col overflow-hidden">
       <TopBar user={me.data} />
       {me.data && !training && loc.pathname === "/" && <PartnerBar />}
+      {me.data && !training && loc.pathname === "/" && <InstallBar />}
       {me.data && training && <TrainingBar user={me.data} />}
       {me.data && mode === "atc" && ["atc", "admin", "instructeur"].includes(me.data.role) && <AtisBanner />}{/* ATIS des aéroports contrôlés */}
       {/* seasonal garland: its own thin strip under the top bar and the ATIS, never drawn over information */}
@@ -750,6 +752,10 @@ export default function AppShell({ children }: { children: (user: User, mode: Ui
       {me.data && <div className="md:hidden" aria-hidden><div className="theme-stripe" /></div>}
       {me.data && <MobileNav user={me.data} mode={mode} />}
       {(me.data?.role === "atc" || me.data?.role === "admin") && <HandoverNotice />}
+      {(me.data?.role === "atc" || me.data?.role === "admin" || (me.data?.role === "pilote" && me.data.access.atc)) && <StayOnline atc={me.data.role !== "pilote"} />}
+      {me.data && ["pilote", "formation_pilote", "admin"].includes(me.data.role) && <PilotAlert />}
+      {me.data && ["atc", "instructeur", "admin"].includes(me.data.role) && <TransferAlert />}
+      {me.data && ["pilote", "atc", "instructeur", "admin"].includes(me.data.role) && <TransferNews />}
       {me.data && <Notepad key={`${me.data.id}${training}`} userId={me.data.id} training={training} atc={mode === "atc"} />}
       {me.data && <NotifSplash user={me.data} />}
       {me.data && <BadgeParty />}

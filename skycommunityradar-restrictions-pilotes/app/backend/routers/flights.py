@@ -1,32 +1,35 @@
 import logging
 import math
-from datetime import timedelta
+import uuid
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from lib.auth import PERMS, authorize, require
-from lib.db import db
-from lib.engine import abandon_at, arrival_taxi_open, pilot_fix_block, record_pilot_fix, end_vector, fmt_alt, give_vector, next_point_after_vector, nudge_vector, go_around, go_around_possible, hold_lap_s, next_point_after_hold, nudge_in_hold, place_in_hold, reconcile_holding, reject_window_open, compute_position, ask_hold_exit, hold_entered_at, start_holding, lined_up_since, marker_nm, move_marker, PUSH_MAX_M, PUSH_MIN_M, push_distance_m, TAXI_PHASES, ACTIONS, ACTIVE, AIR_PHASES, PHASES, taxi_origin, direct_to, taxi_block, enter_phase, rebase, snap_distance, \
+from lib.db import db, world
+from lib.engine import abandon_at, arrival_taxi_open, pilot_fix_block, record_pilot_fix, fmt_alt, give_vector, go_around, go_around_possible, hold_lap_s, place_in_hold, reconcile_holding, reject_window_open, ask_hold_exit, hold_entered_at, start_holding, lined_up_since, marker_nm, move_marker, PUSH_MAX_M, PUSH_MIN_M, push_distance_m, TAXI_PHASES, ACTIONS, ACTIVE, AIR_PHASES, PHASES, taxi_origin, direct_to, taxi_block, enter_phase, rebase, snap_distance, \
     step_for, step_target, track_length, utcnow, aware
-from lib.engine import off_track_nm, resume_point, pilot_move_block, record_pilot_move, pilot_action_block
-from lib.engine import PILOT_CONFIRMS, pilot_may, add_backtrack, confirm_block, set_track
-from lib.tracks import can_replay, refine
+from lib.engine import direct_limit, resume_point, pilot_move_block, record_pilot_move, pilot_action_block
+from lib.engine import RUNWAY_STEPS, backtrack_useful, PILOT_CONFIRMS, pilot_may, add_backtrack, confirm_block, set_track
+from lib.tracks import refine
 from lib.events import log_event
 from lib.geo import haversine_nm
 from lib.osm import on_airport, build_taxi_path, gate_ref, get_graph, get_ground
-from models.schemas import (LatLon, PositionAnswerIn, NavIn, ProfileMarkerIn, TaxiStopIn, RunwaysIn, ActionIn, HoldingIn, ControlIn, FlightDetail, FlightEvent, FlightsResponse, ForcePhaseIn, GatesIn,
-                            NoteIn, NudgeIn, PushPlanIn, StepIn, TaxiIn)
+from models.schemas import (LatLon, PositionAnswerIn, PositionForceIn, NavIn, ProfileMarkerIn, TaxiStopIn, RunwaysIn, ActionIn, HoldingIn, ControlIn, FlightDetail, FlightEvent, FlightsResponse, ForcePhaseIn, GatesIn,
+                            NoteIn, NudgeIn, PushPlanIn, RunwayPlanIn, StepIn, TaxiIn)
 from routers.atc import heartbeat as atc_heartbeat
-from lib import money
+from lib import ceilings, money, pilot_notice, transfer
+from lib.next_step import STEPS, next_step
 from lib.badges import award_id
-from lib.control import ctx_for
-from routers.common import mark_atc_move, controller_block, pilot_confirms_first, delete_flights_data, apply_runway_change, plan_info, ensure_control, check_version, detail, detail_for, load_flight, save, summary
+from lib.control import ctx_for, pilot_entry, wanted
+from routers.moves import apply_pending, force_at, move_aircraft, nudge_aircraft, propose
+from routers.common import atc_move_view, mark_atc_move, controller_block, pilot_confirms_first, delete_flights_data, apply_runway_change, plan_info, ensure_control, check_version, detail, detail_for, load_flight, save, summary
 
 router = APIRouter(prefix="/flights", tags=["flights"])
 logger = logging.getLogger(__name__)
 DEP_GATE_PHASES = {"preparation"}
-TAKEOFF_NUDGE_MAX_NM = 1.0
 DIR_FR = {"N": "le nord", "NE": "le nord-est", "E": "l'est", "SE": "le sud-est", "S": "le sud",
           "SW": "le sud-ouest", "W": "l'ouest", "NW": "le nord-ouest"}
 
@@ -166,6 +169,50 @@ async def list_flights(scope: str = Query("active", pattern="^(active|all|mine)$
     return FlightsResponse(server_time=now, flights=[summary(f, now, ctx) for f in docs])
 
 
+def _banner(f: dict, key: str, codes: list[str], tone: str, **more) -> dict:
+    return {"flight_id": f["id"], "callsign": f["callsign"], "version": f["version"], "controlled": True, "push_dir": None, "to": None, "runway": None,
+            "key": f"{f['id']}:{key}", "codes": codes, "tone": tone, **more}
+
+
+@router.get("/next-step")
+async def my_next_step(sound: Literal["on", "off"] | None = None, user: dict = Depends(require("flight:read"))) -> dict | None:
+    """The step of my flight that waits for me (lib/next_step), asked by every page of a pilot, even hidden.
+    `sound`: did the last alert ring on this page (off: muted, or refused by the browser); told to the controller who calls."""
+    if user["role"] not in ("pilote", "formation_pilote", "admin"):
+        return None
+    now = utcnow()
+    moved = await db.flights.find_one({"pilot_id": user["id"], "phase": {"$in": list(ACTIVE)}, "atc_move.answer": None, "atc_move.id": {"$type": "string"}}, {"_id": 0})
+    m = atc_move_view(moved, user, None, now) if moved else None
+    move = _banner(moved, f"move:{aware(moved['atc_move'].get('first') or moved['atc_move']['at']).timestamp():.0f}", ["move_ok", "move_no"], "now", move=m) if m and m["ask"] else None
+    told = await db.flights.find_one({"pilot_id": user["id"], "phase": {"$in": list(ACTIVE)}}, {"_id": 0}, sort=[("updated_at", -1)])
+    if told and (c := pilot_notice.calling(told, now)) and not c["ack"]:  # before anything else: the controller waits for an answer
+        silent = c["silent"] if sound is None or c["silent"] is False else sound == "off"  # one page that rings is enough
+        if not c["seen"] or c["silent"] != silent:
+            await db.flights.update_one({"id": told["id"], "call.id": c["id"]}, {"$set": {"call.seen": c["seen"] or now, "call.silent": silent}})
+        return _banner(told, f"call:{c['id']}", ["ack"], "call", call={k: c[k] for k in ("id", "by", "frequency")})
+    if move and m["pending"]:
+        return move
+    entering = await db.flights.find_one({"pilot_id": user["id"], "phase": {"$in": list(ACTIVE)}, "handoff.ask": {"$type": "object"}}, {"_id": 0})
+    ceiling = None
+    if entering and (q := transfer.question(entering)):
+        if to := transfer.find((await ctx_for(user, now)).positions, q["to"]):
+            ceiling = _banner(entering, f"ceiling:{'wait' if q['again'] else 'ask'}:{q['id']}", ["below_yes"] if q["again"] else ["below_yes", "below_no"], "when" if q["again"] else "now",
+                              ceiling={"wait": bool(q["again"]), "fl": q["fl"], "to": q["to"], "frequency": to["frequency"]})
+    if ceiling and not ceiling["ceiling"]["wait"]:
+        return ceiling
+    if told and (todo := pilot_notice.waiting(told, now)):
+        return _banner(told, f"notice:{todo[-1]['id']}", ["ack"], "now", notices=todo)
+    if move or ceiling:
+        return move or ceiling
+    f = await db.flights.find_one({"pilot_id": user["id"], "phase": {"$in": list(STEPS)}}, {"_id": 0}, sort=[("updated_at", -1)])
+    if not f:
+        return None
+    r = (await ctx_for(user, now)).responsible(f)
+    if r and r["user_id"] == user["id"] and not world():
+        return None  # an administrator who controls their own flight
+    return next_step(f, bool(r), now)
+
+
 @router.get("/{flight_id}", response_model=FlightDetail)
 async def get_flight(flight_id: str, user: dict = Depends(require("flight:read"))):
     return await detail_for(await load_flight(flight_id), user)
@@ -192,11 +239,8 @@ async def simbrief_pdf(flight_id: str, user: dict = Depends(require("flight:read
 
 @router.get("/{flight_id}/replay")
 async def flight_replay(flight_id: str, user: dict = Depends(require("flight:read"))):
-    """Replay of a flight: its recorded positions (lib/tracks) and its journal, in time order. Reserved to the pilot
-    of the flight, the responsables and the administrators."""
+    """Replay of a flight: its recorded positions (lib/tracks) and its journal, in time order. Open to every member."""
     f = await load_flight(flight_id)
-    if not can_replay(user, f):
-        raise HTTPException(403, "Le replay d'un vol est réservé à son pilote, aux responsables et aux administrateurs.")
     samples = [[int(aware(s["t"]).timestamp() * 1000), s["lat"], s["lon"], s.get("alt", 0), s.get("hdg", 0),
                 s.get("phase"), bool(s.get("ground"))]
                async for s in db.flight_tracks.find({"flight_id": flight_id}, {"_id": 0}).sort("t", 1)]
@@ -236,9 +280,36 @@ async def give_pushback(flight_id: str, body: PushPlanIn, user: dict = Depends(r
         raise HTTPException(409, "Le repoussage se donne avant le départ du poste.")
     await check_push_point(f, body.pushback_to)
     f["push_plan"] = {"dir": body.pushback_dir, "to": {"lat": round(body.pushback_to.lat, 7), "lon": round(body.pushback_to.lon, 7)}}
-    f["ready_at"] = {k: v for k, v in (f.get("ready_at") or {}).items() if k != "preparation:repoussage"}  # new instruction: 2 min again
+    f["ready_at"] = {k: v for k, v in (f.get("ready_at") or {}).items() if k != "preparation:repoussage"}  # new instruction: the delay starts again
     await save(f, body.version)
     await log_event("controle", "Repoussage donné", user, f, f"nez vers {DIR_FR[body.pushback_dir]}, au pilote de confirmer")
+    return detail(f, user, now, ctx)
+
+
+@router.put("/{flight_id}/runway-plan", response_model=FlightDetail)
+async def give_runway(flight_id: str, body: RunwayPlanIn, user: dict = Depends(require("flight:control"))):
+    """Controlled flight at the holding point: the controller chooses (line up or backtrack, then hold or take off), the
+    pilot confirms when they start. Lined up and holding: only the take-off is given, or taken back."""
+    f = await load_flight(flight_id)
+    check_version(f, body.version)
+    now = utcnow()
+    ensure_control(f, user, ctx := await ctx_for(user, now))
+    if f["phase"] not in ("point_attente", "alignement"):
+        raise HTTPException(409, "L'alignement et le décollage se donnent au point d'attente ou sur la piste.")
+    if f.get("takeoff_cleared"):
+        raise HTTPException(409, "Décollage déjà confirmé : l'avion s'aligne puis décolle tout seul.")
+    if f["phase"] == "point_attente":
+        if body.backtrack and not backtrack_useful(f):
+            raise HTTPException(409, "L'avion entre déjà au début de la piste : il n'a pas à la remonter.")
+        what = f"{'remonter la piste' if body.backtrack else 's' + chr(39) + 'aligner'} et {'décoller' if body.takeoff else 'maintenir'}"
+    else:
+        body.backtrack = bool((f.get("runway_plan") or {}).get("backtrack"))
+        what = "décoller" if body.takeoff else "maintenir sur la piste"
+    f["runway_plan"] = {"backtrack": body.backtrack, "takeoff": body.takeoff}
+    # new instruction: the delay starts again
+    f["ready_at"] = {k: v for k, v in (f.get("ready_at") or {}).items() if k.split(":")[1] not in RUNWAY_STEPS}
+    await save(f, body.version)
+    await log_event("controle", "Autorisation donnée", user, f, f"{what}, au pilote de confirmer")
     return detail(f, user, now, ctx)
 
 
@@ -260,12 +331,14 @@ async def do_action(flight_id: str, body: ActionIn, user: dict = Depends(require
     if not by_pilot:
         ensure_control(f, user, ctx)
     for_pilot = body.action in PILOT_CONFIRMS and pilot_confirms_first(f, user, r)
-    if body.action == "repoussage" and (by_pilot or for_pilot) and f.get("push_plan"):
+    # the pushback given by the controller is the one done, whoever confirms it (an administrator flying their own
+    # flight used to be refused: « Indiquez l'orientation… »); an administrator may still send another direction
+    if body.action == "repoussage" and f.get("push_plan") and (by_pilot or for_pilot or not body.pushback_dir):
         body.pushback_dir, body.pushback_to = f["push_plan"]["dir"], LatLon(**f["push_plan"]["to"])
     if f["phase"] in a["frm"] and body.action in PILOT_CONFIRMS and (by_pilot or for_pilot):
         why, at = controller_block(f, body.action, utcnow()) if for_pilot else (confirm_block(f, body.action, utcnow()), None)
         if why:
-            raise HTTPException(409, why + (" Vous pourrez le faire à sa place après 2 minutes." if at else ""))
+            raise HTTPException(409, why + (" Vous pourrez le faire à sa place après 1 minute." if at else ""))
     if body.action == "repoussage" and not body.pushback_dir:
         raise HTTPException(422, "Indiquez l'orientation de l'avion après le repoussage (Nord, Nord-Est, Est…).")
     if body.action == "repoussage":
@@ -281,11 +354,17 @@ async def do_action(flight_id: str, body: ActionIn, user: dict = Depends(require
         raise HTTPException(409, "Un vol se termine au parking d'arrivée. Ici, repartez en vol ou annulez le vol.")
     if body.action == "go_around" and not go_around_possible(f, utcnow()):
         raise HTTPException(409, "La remise de gaz se fait en courte finale (moins de 12 NM de la piste) ou après le toucher.")
+    if by_pilot or for_pilot or body.action != "decollage" or f["phase"] != "point_attente":
+        body.backtrack = False  # chosen by the controller, or nothing to backtrack
+    elif body.backtrack and not backtrack_useful(f):
+        raise HTTPException(409, "L'avion entre déjà au début de la piste : il n'a pas à la remonter.")
     now = utcnow()
     if user["role"] in ("pilote", "formation_pilote") and body.action in ("approche", "atterrissage") and (why := pilot_action_block(f, body.action, now)):
         raise HTTPException(409, why)
     before = f["phase"]
     to = f.get("prev_phase") if body.action == "reprendre" else a["to"]
+    if body.action in ("go_around", "interrompre_decollage", "retour_parking", "suspendre", "reprendre"):
+        pilot_notice.tell(f, user, r, "phase", body.action, now)
     if (why := taxi_block(f, to, bool(ctx.responsible(f)))):
         raise HTTPException(409, why)
     if body.action == "repoussage":
@@ -326,7 +405,8 @@ async def do_action(flight_id: str, body: ActionIn, user: dict = Depends(require
             enter_phase(f, to, now)
         if to == "alignement" and body.action != "reprendre":
             await lineup_on_taxiways(f)
-            if body.action == "remonter_piste" and add_backtrack(f):
+            by_plan = body.action == "decollage" and (body.backtrack or (r and (f.get("runway_plan") or {}).get("backtrack")))
+            if (body.action == "remonter_piste" or by_plan) and add_backtrack(f):
                 set_track(f, "lineup", 0.0, now)  # the path changed: start it from the holding point
         if cleared_lineup:
             f["takeoff_cleared"] = True
@@ -358,9 +438,6 @@ async def do_action(flight_id: str, body: ActionIn, user: dict = Depends(require
     return detail(f, user, now, ctx)
 
 
-SNAP_AIR_NM, SNAP_GROUND_NM = 5.0, 0.1  # « replacer sur la route »: a click further than this is refused
-
-
 @router.post("/{flight_id}/control", response_model=FlightDetail)
 async def control(flight_id: str, body: ControlIn, user: dict = Depends(require("flight:control"))):
     f = await load_flight(flight_id)
@@ -377,52 +454,18 @@ async def control(flight_id: str, body: ControlIn, user: dict = Depends(require(
         p["hold"], label = True, "Pause de la progression"
     elif body.op == "resume":
         p["hold"], label = False, "Reprise de la progression"
-    elif body.op == "set_waypoint":
-        if f["phase"] not in AIR_PHASES:
-            raise HTTPException(409, "Le choix du point courant n'est possible qu'en vol.")
-        i = body.waypoint_index
-        if i is None or not (0 <= i < len(f["route"])):
-            raise HTTPException(400, "Index de point invalide.")
-        reconcile_holding(f, f["route"][i]["cum_nm"], now)
-        end_vector(f, now)  # back on the route: the vectors end
-        p["anchor_dist"], f["manual_position"] = f["route"][i]["cum_nm"], None
-        f["last_wp_index"] = i
-        label, details = "Correction : point courant", f"Placé sur {f['route'][i]['ident']}"
-    elif body.op == "set_progress":
-        if body.progress_nm is None or not p.get("track"):
-            raise HTTPException(400, "Aucune trajectoire active à ajuster.")
-        reconcile_holding(f, min(body.progress_nm, track_length(f, p["track"])), now)
-        end_vector(f, now)  # back on the route: the vectors end
-        p["anchor_dist"] = min(body.progress_nm, track_length(f, p["track"]))
-        f["manual_position"] = None
-        label, details = "Correction : progression sur la trajectoire", f"{p['anchor_dist']:.1f} NM"
-    elif body.op == "set_position":
-        if body.lat is None or body.lon is None:
-            raise HTTPException(400, "Coordonnées manquantes.")
-        if body.mode == "snap" and p.get("track") == "air" and place_in_hold(f, body.lat, body.lon, now):
-            f["manual_position"] = None
-            label = f"Correction : avion replacé dans le hold sur {f['holding']['ident']}"
-        elif body.mode == "snap":
-            if not p.get("track") or track_length(f, p["track"]) <= 0:
-                raise HTTPException(409, "Aucune trajectoire active : l'avion n'a pas encore de route à suivre ici.")
-            if off_track_nm(f, body.lat, body.lon) > (SNAP_AIR_NM if p["track"] == "air" else SNAP_GROUND_NM):
-                raise HTTPException(422, "Cliquez sur la route de l'avion. Pour le mettre ailleurs, utilisez « Placer librement ».")
-            snapped = snap_distance(f, body.lat, body.lon)
-            reconcile_holding(f, snapped, now)
-            end_vector(f, now)  # back on the route: the vectors end
-            p["anchor_dist"], f["manual_position"] = snapped, None
-            label = "Correction : position recalée sur la trajectoire"
-        else:
-            end_vector(f, now)  # placed by hand: the vectors end
-            f["manual_position"] = {"lat": body.lat, "lon": body.lon}
-            label = "Correction : position manuelle (progression figée)"
-        details = f"{body.lat:.4f}, {body.lon:.4f}"
+    elif body.op in ("set_waypoint", "set_progress", "set_position"):
+        if pilot_confirms_first(f, user, ctx.responsible(f)):
+            propose(f, user, ctx.responsible(f)["callsign"], now, lambda g: move_aircraft(g, body, now), body)
+            return await _proposed(f, user, now, ctx, body.version)
+        label, details = move_aircraft(f, body, now)
     elif body.op == "clear_position":
         mp = f.get("manual_position")
         label = "L'avion continue"
         to = resume_point(f, now)
         if to is not None:
             # placed away from its route: it joins it with a direct, recorded like any other direct
+            no_direct_past_tod(f, user, body.waypoint_index, now)
             p["anchor_dist"] = snap_distance(f, mp["lat"], mp["lon"])
             try:
                 ident = direct_to(f, body.waypoint_index if body.waypoint_index is not None else to, now)
@@ -442,11 +485,13 @@ async def control(flight_id: str, body: ControlIn, user: dict = Depends(require(
     elif body.op == "direct_to":
         if f["phase"] not in AIR_PHASES or body.waypoint_index is None:
             raise HTTPException(409, "Le changement de route n'est possible qu'en vol.")
+        no_direct_past_tod(f, user, body.waypoint_index, now)
         try:
             ident = direct_to(f, body.waypoint_index, now)
         except ValueError as e:
             raise HTTPException(400, str(e))
         label, details = "Modification de route", f"Direct {ident}"
+        pilot_notice.tell(f, user, ctx.responsible(f), "nav", "direct", now, ident=ident)
     if body.op in ("set_waypoint", "set_progress", "set_position"):
         mark_atc_move(f, user, ctx, now)
     await save(f, body.version)
@@ -454,20 +499,201 @@ async def control(flight_id: str, body: ControlIn, user: dict = Depends(require(
     return detail(f, user, now, ctx)
 
 
-@router.post("/{flight_id}/position-answer")
-async def answer_position(flight_id: str, body: PositionAnswerIn, user: dict = Depends(require("flight:read"))):
-    """The pilot says whether the place chosen by the controller is right. Information only: the flight goes on."""
-    f = await load_flight(flight_id)
+def no_direct_past_tod(f: dict, user: dict, target: int | None, now) -> None:
+    """A controller brings the aircraft to its TOD first: the descent would start in the wrong place."""
+    if target is None or user["role"] not in ("atc", "instructeur", "admin"):
+        return
+    last = direct_limit(f, now)
+    if last is not None and target > last:
+        raise HTTPException(409, f"Ce direct saute le TOD (début de descente) : choisissez un point jusqu'à {f['route'][last]['ident']}.")
+
+
+async def _proposed(f: dict, user: dict, now, ctx, version: int) -> FlightDetail:
+    """The move waits for the pilot: the aircraft goes on along its track."""
+    await save(f, version)
+    w = f["atc_move"]["pending"]
+    await log_event("position", "Nouvelle position proposée au pilote", user, f, " · ".join(x for x in (w["label"], w["details"]) if x))
+    return detail(f, user, now, ctx)
+
+
+class TransferIn(BaseModel):
+    action: Literal["give", "keep", "take"]
+    to: str | None = Field(default=None, max_length=20)  # give: next position, None = UNICOM
+
+
+@router.post("/{flight_id}/transfer", response_model=FlightDetail)
+async def transfer_flight(flight_id: str, body: TransferIn, user: dict = Depends(require("flight:control"))):
+    """The controller gives the aircraft to the next one (or to nobody), keeps it a little longer, or takes it back."""
+    for attempt in range(4):  # the engine may save the flight at the same moment
+        f, now = await load_flight(flight_id), utcnow()
+        ctx = await ctx_for(user, now)
+        r = ctx.responsible(f)
+        if f["phase"] not in ACTIVE or not transfer.airborne(f):
+            raise HTTPException(409, "Le transfert se fait en vol, avant l'atterrissage.")
+        if body.action == "take":
+            if not ctx.can_take_back(f):
+                raise HTTPException(409, "Ce vol n'est plus à reprendre.")
+            mine = ctx.taking(f)
+            transfer.give(f, mine, None, now, user["display_name"], ctx.positions, *wanted(f, ctx.positions, now))
+            event = ("Vol pris par le contrôle", mine)
+        else:
+            if not r or not ctx.can_manage(f):
+                raise HTTPException(403, "Ce vol n'est pas sous votre contrôle.")
+            if body.action == "keep":
+                if not transfer.reminder(f, ctx.positions, r, now):
+                    raise HTTPException(409, "Le vol a déjà changé de contrôleur, ou n'est pas à la limite de votre zone.")
+                transfer.keep(f, now)
+                event = ("Vol gardé par le contrôleur", f"{r['callsign']} : rappel dans 5 minutes")
+            else:
+                # any open approach or centre: the aircraft may be somewhere else than on the radar
+                to = transfer.find(ctx.positions, body.to)
+                if body.to and (not to or to["type"] not in ("APP", "CTR") or to["user_id"] == r["user_id"]):
+                    raise HTTPException(409, "Ce contrôleur ne peut plus recevoir le vol : regardez la fiche, elle est à jour.")
+                transfer.give(f, body.to, r["callsign"], now, user["display_name"], ctx.positions, *wanted(f, ctx.positions, now))
+                event = ("Transfert", f"{r['callsign']} → {body.to or transfer.UNICOM}")
+        try:
+            await save(f, f["version"])
+            break
+        except HTTPException:
+            if attempt == 3:
+                raise
+    await log_event("controle", event[0], user, f, event[1])
+    return detail(f, user, now, await ctx_for(user, now))
+
+
+@router.post("/{flight_id}/call", response_model=FlightDetail)
+async def call_pilot(flight_id: str, user: dict = Depends(require("flight:control"))):
+    """The controller no longer hears the pilot: a loud alert on every page of their site, repeated until they answer."""
+    f, now = await load_flight(flight_id), utcnow()
+    ctx = await ctx_for(user, now)
+    if f["phase"] not in ACTIVE:
+        raise HTTPException(409, "Le vol est clôturé.")
+    if not ctx.is_controller or not ctx.can_manage(f) or f["pilot_id"] == user["id"]:
+        raise HTTPException(403, "Seul le contrôleur responsable du vol peut appeler son pilote.")
+    c = pilot_notice.calling(f, now)
+    if c and (left := pilot_notice.CALL_AGAIN_S - (now - aware(c["at"])).total_seconds()) > 0:
+        raise HTTPException(409, f"Le pilote vient d'être appelé : attendez {math.ceil(left)} secondes.")
+    r = ctx.responsible(f)
+    mine = bool(r and r["user_id"] == user["id"])
+    f["call"] = {"id": uuid.uuid4().hex, "by": r["callsign"] if mine else user["display_name"], "frequency": r["frequency"] if mine else None,
+                 "user_id": user["id"], "at": now, "seen": None, "silent": None, "ack": None}
+    await db.flights.update_one({"id": f["id"]}, {"$set": {"call": f["call"]}})
+    await log_event("controle", "Pilote appelé par le contrôleur", user, f, "alerte sonore")
+    return detail(f, user, now, ctx)
+
+
+class AckIn(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=10)
+
+
+@router.post("/{flight_id}/ack", response_model=FlightDetail)
+async def acknowledge(flight_id: str, body: AckIn, user: dict = Depends(require("flight:read"))):
+    """« Bien reçu » / « J'arrive »."""
+    f, now = await load_flight(flight_id), utcnow()
     if f["pilot_id"] != user["id"]:
         raise HTTPException(403, "Ce vol appartient à un autre pilote.")
-    done = await db.flights.update_one(
-        {"id": flight_id, "phase": {"$in": list(ACTIVE)}, "atc_move.id": body.id, "atc_move.answer": None},
-        {"$set": {"atc_move.answer": "ok" if body.ok else "wrong"}, "$inc": {"version": 1}})
-    if not done.modified_count:
-        raise HTTPException(409, "Votre avion a été déplacé entre-temps : vérifiez sa position.")
-    await log_event("position", "Position confirmée par le pilote" if body.ok else "Mauvaise position signalée par le pilote", user, f,
-                    f"après le déplacement par {f['atc_move']['by']}")
-    return {"ok": True}
+    if f.get("notices"):
+        await db.flights.update_one({"id": f["id"]}, {"$set": {"notices.$[n].ack": now}}, array_filters=[{"n.id": {"$in": body.ids}, "n.ack": None}])
+    res = await db.flights.update_one({"id": f["id"], "call.id": {"$in": body.ids}, "call.ack": None}, {"$set": {"call.ack": now}})
+    if res.modified_count:
+        await log_event("controle", "Le pilote a répondu à l'appel", user, f)
+    return await detail_for(await load_flight(flight_id), user, now)
+
+
+class CeilingAnswerIn(BaseModel):
+    to: str = Field(max_length=20)  # the approach
+    below: bool
+
+
+@router.post("/{flight_id}/ceiling-answer", response_model=FlightDetail)
+async def answer_ceiling(flight_id: str, body: CeilingAnswerIn, user: dict = Depends(require("flight:read"))):
+    """The pilot reads the altitude in the simulator: at the ceiling of the approach or below, the approach takes the flight at once."""
+    for attempt in range(4):
+        f, now = await load_flight(flight_id), utcnow()
+        if f["pilot_id"] != user["id"]:
+            raise HTTPException(403, "Ce vol appartient à un autre pilote.")
+        ctx = await ctx_for(user, now)
+        q = transfer.question(f)
+        to = next((p for p in pilot_entry(f, ctx.positions, now) if p["callsign"] == body.to), None)
+        if f["phase"] not in ACTIVE or not to or (not body.below and (not q or q["to"] != body.to or q["again"])):
+            raise HTTPException(409, "Cette question n'est plus d'actualité : le vol a changé entre-temps.")
+        before, fl = ctx.responsible(f), f"FL {ceilings.of(to):03d}"
+        if body.below:
+            transfer.give(f, body.to, before["callsign"] if before else None, now, user["display_name"], ctx.positions, *wanted(f, ctx.positions, now))
+        else:
+            transfer.above_now(f, now)
+        try:
+            await save(f, f["version"])
+            break
+        except HTTPException:
+            if attempt == 3:
+                raise
+    if body.below:
+        await log_event("controle", "Transfert", user, f, f"{before['callsign'] if before else transfer.UNICOM} → {body.to} : le pilote confirme être au {fl} ou en dessous")
+    else:
+        await log_event("controle", "Le pilote est encore au-dessus du plafond", user, f, f"{body.to}, {fl} : la question sera reposée")
+    return detail(f, user, now, await ctx_for(user, now))
+
+
+@router.post("/{flight_id}/position-answer", response_model=FlightDetail)
+async def answer_position(flight_id: str, body: PositionAnswerIn, user: dict = Depends(require("flight:read"))):
+    """The pilot answers the place chosen by the controller. Proposed: the aircraft is moved only if they accept.
+    Already moved (forced, or by an administrator): information only."""
+    for attempt in range(4):
+        f = await load_flight(flight_id)
+        if f["pilot_id"] != user["id"]:
+            raise HTTPException(403, "Ce vol appartient à un autre pilote.")
+        now, m = utcnow(), f.get("atc_move") or {}
+        if f["phase"] not in ACTIVE or m.get("id") != body.id or m.get("answer"):
+            raise HTTPException(409, "La position proposée a changé entre-temps : regardez la carte.")
+        w = m.pop("pending", None)
+        if w and body.ok:
+            try:
+                apply_pending(f, w, now)
+            except ValueError as e:
+                raise HTTPException(409, str(e))
+        m["answer"], m["at"] = ("ok" if body.ok else "refused" if w else "wrong"), now
+        try:
+            await save(f, f["version"])
+            break
+        except HTTPException:
+            if attempt == 3:  # the engine keeps saving the flight at the same moment
+                raise
+    if w:
+        await log_event("position", "Avion replacé, accepté par le pilote" if body.ok else "Nouvelle position refusée par le pilote", user, f,
+                        f"proposée par {m['by']} · {w['label']}")
+    else:
+        await log_event("position", "Position confirmée par le pilote" if body.ok else "Mauvaise position signalée par le pilote", user, f,
+                        f"après le déplacement par {m['by']}")
+    return detail(f, user, now, await ctx_for(user, now))
+
+
+@router.post("/{flight_id}/position-force", response_model=FlightDetail)
+async def force_position(flight_id: str, body: PositionForceIn, user: dict = Depends(require("flight:control"))):
+    """The controller moves the aircraft without the answer of the pilot (after a delay), or takes the proposal back."""
+    f = await load_flight(flight_id)
+    check_version(f, body.version)
+    now = utcnow()
+    ensure_control(f, user, ctx := await ctx_for(user, now))
+    m = f.get("atc_move") or {}
+    if m.get("id") != body.id or m.get("answer") or not m.get("pending"):
+        raise HTTPException(409, "Cette position n'attend plus la réponse du pilote.")
+    if body.cancel:
+        f["atc_move"] = None
+        await save(f, body.version)
+        await log_event("position", "Nouvelle position annulée", user, f)
+        return detail(f, user, now, ctx)
+    if now < force_at(m):
+        raise HTTPException(409, "C'est au pilote de répondre. Vous pourrez forcer après 1 minute sans réponse.")
+    w = m["pending"]
+    try:
+        apply_pending(f, w, now)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    mark_atc_move(f, user, ctx, now)  # the pilot is told, and may still say that the place is wrong
+    await save(f, body.version)
+    await log_event("position", "Position forcée, sans réponse du pilote", user, f, " · ".join(x for x in (w["label"], w["details"]) if x))
+    return detail(f, user, now, ctx)
 
 
 @router.post("/{flight_id}/step", response_model=FlightDetail)
@@ -514,8 +740,7 @@ async def nudge(flight_id: str, body: NudgeIn, user: dict = Depends(require("fli
     under_control = user["role"] in ("pilote", "formation_pilote") and ctx.responsible(f) is not None
     if not under_control:
         ensure_control(f, user, ctx)
-    p = f["progress"]
-    track = p.get("track")
+    track = f["progress"].get("track")
     if under_control and (why := pilot_fix_block(f, utcnow(), 0.0, 0.0)):
         raise HTTPException(409, why)
     if f["phase"] not in ACTIVE or not track or track_length(f, track) <= 0:
@@ -525,112 +750,28 @@ async def nudge(flight_id: str, body: NudgeIn, user: dict = Depends(require("fli
         if (why := pilot_move_block(f, now)):
             raise HTTPException(409, why)
         record_pilot_move(f, now)
-    if not body.waypoint or not (f.get("vector") or f.get("holding")):  # « point suivant » there is a direct, not a move
+    # « point suivant » on vectors or in a hold is a direct: an instruction, not a move
+    if not (body.waypoint == "next" and (f.get("vector") or hold_entered_at(f, now))):
+        if pilot_confirms_first(f, user, ctx.responsible(f)):
+            propose(f, user, ctx.responsible(f)["callsign"], now, lambda g: nudge_aircraft(g, body, now), body)
+            return await _proposed(f, user, now, ctx, body.version)
         mark_atc_move(f, user, ctx, now)
-    rebase(f, now)
-    if mp := f.get("manual_position"):  # placed by hand: from there, not from where it was before
-        p["anchor_dist"] = snap_distance(f, mp["lat"], mp["lon"])
-    total, d = track_length(f, track), p["anchor_dist"]
-    before = d
 
-    def checked(to: float) -> float:
+    def limits(delta: float, to: float) -> None:
         """Controlled pilot: the move is refused beyond the limits, and counted."""
         if under_control:
-            if (why := pilot_fix_block(f, now, to - before, to)):
+            if (why := pilot_fix_block(f, now, delta, to)):
                 raise HTTPException(409, why)
-            record_pilot_fix(f, now, to - before)
-        return to
+            record_pilot_fix(f, now, delta)
 
-    h = f.get("holding") if track == "air" else None
-    if body.from_index is not None:  # recalage : « l'avion est à X NM avant / après tel point de sa route »
-        route = f["route"]
-        if track != "air":
-            raise HTTPException(409, "Le recalage sur un point se fait en vol, sur la route (pas au roulage).")
-        if f["phase"] == "decollage":
-            raise HTTPException(409, "Pendant le décollage, avancez l'avion par petits pas.")
-        if f.get("vector"):
-            raise HTTPException(409, "En vecteurs : faites d'abord reprendre la route à l'avion (direct vers un point).")
-        if h and hold_entered_at(f, now):
-            raise HTTPException(409, "Dans le hold : faites d'abord sortir l'avion du hold.")
-        if not 0 <= body.from_index < len(route):
-            raise HTTPException(422, "Point inconnu sur la route de ce vol.")
-        w, off = route[body.from_index], float(body.from_nm or 0.0)
-        d = max(0.0, min(total, float(w["cum_nm"]) + off))
-        if h:  # en route vers le hold : jamais au-delà de son point
-            d = min(d, h["fix_nm"])
-        p["anchor_dist"] = checked(d)
-        f["manual_position"] = None
-        f["last_wp_index"] = compute_position(f, now)["wp_index"]
-        await save(f, body.version)
-        where = f"sur {w['ident']}" if abs(off) < 0.05 else f"{abs(off):g} NM {'après' if off > 0 else 'avant'} {w['ident']}"
-        await log_event("position", "Position recalée sur un point de la route", user, f,
-                        f"{where} ({d:.1f} / {total:.1f} NM)")
-        return detail(f, user, now, ctx)
-    if track == "air" and f.get("vector"):  # en vecteurs : le long du cap ; ⏭ = reprendre la route (direct)
-        if body.waypoint == "prev":
-            raise HTTPException(409, "En vecteurs, l'avion avance ou recule le long de son cap (pas de point précédent).")
-        if body.waypoint == "next":
-            nxt = next_point_after_vector(f)
-            if nxt is None:
-                raise HTTPException(409, "Plus aucun point de la route devant l'avion.")
-            try:
-                target = direct_to(f, nxt, now)
-            except ValueError as e:
-                raise HTTPException(409, str(e))
-            await save(f, body.version)
-            await log_event("controle", "Fin des vecteurs", user, f, f"direct {target} depuis la position de l'avion")
-            return detail(f, user, now, ctx)
-        if body.delta_nm is None:
-            raise HTTPException(400, "Indiquez un décalage.")
-        nudge_vector(f, body.delta_nm, now)
-        await save(f, body.version)
-        await log_event("position", "Position ajustée en vecteurs", user, f, f"{body.delta_nm:+.1f} NM le long du cap")
-        return detail(f, user, now, ctx)
-    if h and hold_entered_at(f, now):  # en hold : l'avion avance ou recule SUR le hold, pas sur la route
-        if not body.waypoint and body.delta_nm is None:
-            raise HTTPException(400, "Indiquez un décalage ou un point.")
-        ident = h["ident"]
-        nxt = next_point_after_hold(f) if body.waypoint == "next" else None
-        if nxt is not None:
-            # « point suivant » : l'avion quitte le hold là où il est et file en direct vers le point suivant
-            try:
-                target = direct_to(f, nxt, now)
-            except ValueError as e:
-                raise HTTPException(409, str(e))
-            await save(f, body.version)
-            await log_event("hold", f"Sortie du hold sur {ident}", user, f, f"direct {target} depuis la position dans le hold")
-            return detail(f, user, now, ctx)
-        note = nudge_in_hold(f, body.delta_nm, (1 if body.waypoint == "next" else -1) if body.waypoint else 0, now)
-        f["manual_position"] = None
-        await save(f, body.version)
-        await log_event("position", "Position ajustée dans le hold", user, f, note or f"hold sur {ident}")
-        return detail(f, user, now, ctx)
-    if f["phase"] == "decollage":
-        # take-off: small steps only, a click must never skip the climb (« en route » comes 5 NM after lift-off)
-        if body.waypoint:
-            raise HTTPException(409, "Pendant le décollage, avancez l'avion par petits pas (pas de saut de point).")
-        if body.delta_nm is not None:
-            body.delta_nm = max(-TAKEOFF_NUDGE_MAX_NM, min(TAKEOFF_NUDGE_MAX_NM, body.delta_nm))
-    if body.waypoint and track == "air":
-        cums = [w["cum_nm"] for w in f["route"]]
-        if body.waypoint == "next":
-            d = next((c for c in cums if c > d + 0.05), total)
-        else:
-            d = next((c for c in reversed(cums) if c < d - 0.05), 0.0)
-    elif body.delta_nm is not None:
-        d += body.delta_nm
-    else:
-        raise HTTPException(400, "Indiquez un décalage ou un point.")
-    d = max(0.0, min(total, d))
-    if h:  # en route vers le hold : l'avion s'arrête à son point et y entre, il ne le dépasse pas
-        d = min(d, h["fix_nm"])
-    p["anchor_dist"] = checked(d)
-    f["manual_position"] = None
-    if track == "air":
-        f["last_wp_index"] = compute_position(f, now)["wp_index"]
+    direct = body.waypoint == "next" and (f.get("vector") or hold_entered_at(f, now))
+    kind, label, details = nudge_aircraft(f, body, now, limits)
+    if direct:
+        pilot_notice.tell(f, user, ctx.responsible(f), "nav", "other", now, text=details or label)
+    if under_control and kind == "position":
+        label += " par le pilote contrôlé"
     await save(f, body.version)
-    label = "Position ajustée " + ("en avant" if p["anchor_dist"] >= before else "en arrière") + (" par le pilote contrôlé" if under_control else "")
-    await log_event("position", label, user, f, f"{'roulage' if track != 'air' else 'route'} : {p['anchor_dist']:.2f} / {total:.2f} NM")
+    await log_event(kind, label, user, f, details)
     return detail(f, user, now, ctx)
 
 
@@ -682,6 +823,8 @@ async def set_gates(flight_id: str, body: GatesIn, user: dict = Depends(require(
         changes.append(f"arrivée {'assignée' if f['arr_gate_by'] == 'atc' else 'souhaitée'} {body.arr_gate or '—'}")
     if not changes:
         return detail(f, user, utcnow(), ctx)
+    if refs := {k: g for k, g in (("dep", body.dep_gate), ("arr", body.arr_gate)) if g and any(c.startswith({"dep": "départ", "arr": "arrivée"}[k]) for c in changes)}:
+        pilot_notice.tell(f, user, ctx.responsible(f), "gate", "gate", utcnow(), **refs)
     await save(f, body.version)
     await log_event("poste", "Postes de stationnement modifiés", user, f, ", ".join(changes))
     return detail(f, user, utcnow(), ctx)
@@ -750,6 +893,8 @@ async def set_taxi(flight_id: str, body: TaxiIn, user: dict = Depends(require("f
         # l'avion est ramené sur la sortie choisie (même déjà dépassée) et figé jusqu'au début du roulage
         f["progress"].update(track="taxi_in", anchor_dist=0.0, anchor_at=now, hold=False)  # immobile tant que la phase n'est pas « roulage »
         f["manual_position"] = None
+    if was_on_track and f["phase"] in TAXI_PHASES:  # changed on the way; the first one is a step to confirm (lib/next_step)
+        pilot_notice.tell(f, user, ctx.responsible(f), "taxi", "taxi", now, names=t["names"], to=(f.get("holding_point") if out else gate or {}).get("ref"))
     await save(f, body.version)
     what = "départ" if out else "arrivée"
     await log_event("roulage", f"Itinéraire de roulage ({what}) {'modifié' if was_on_track else 'défini'}", user, f,
@@ -788,6 +933,8 @@ async def navigation(flight_id: str, body: NavIn, user: dict = Depends(require("
             bits.append(fmt_alt(body.altitude_ft))
         if body.speed_kt:
             bits.append(f"{body.speed_kt} kt")
+        pilot_notice.tell(f, user, r, "nav", "vector", now, heading=body.heading % 360 or 360, turn=body.turn,
+                          level=fmt_alt(body.altitude_ft) if body.altitude_ft is not None else None, kt=body.speed_kt)
         await save(f, body.version)
         await log_event("controle", "Vecteurs radar", user, f, ", ".join(bits) + (f" (fin du hold sur {h['ident']})" if h else ""))
         return detail(f, user, now, ctx)
@@ -797,6 +944,7 @@ async def navigation(flight_id: str, body: NavIn, user: dict = Depends(require("
     if body.op == "hold" and f.get("vector"):
         raise HTTPException(409, "L'avion est en vecteurs : faites-lui d'abord rejoindre sa route avec un direct.")
     if body.op == "direct":
+        no_direct_past_tod(f, user, body.waypoint_index, now)
         had_vector = bool(f.get("vector"))
         try:
             ident = direct_to(f, body.waypoint_index, now)
@@ -831,6 +979,9 @@ async def navigation(flight_id: str, body: NavIn, user: dict = Depends(require("
             if body.turns and entered and body.turns * lap <= (now - entered).total_seconds():
                 h["turns"] = math.ceil((now - entered).total_seconds() / lap)  # already flown: ends with the lap in progress
             label, details = f"Hold prolongé sur {h['ident']}", f"{body.turns} tour(s) au total" if body.turns else "jusqu'à nouvel ordre"
+    code = "hold_cancel" if label.startswith("Hold annulé") else body.op
+    pilot_notice.tell(f, user, ctx.responsible(f), "nav", code, now, ident=ident if body.op == "direct" else hp["ident"] if body.op == "hold" else h["ident"],
+                      turns=body.turns, turn=hp["turn"] if body.op == "hold" else None)
     await save(f, body.version)
     await log_event("hold" if body.op != "direct" else "controle", label, user, f, details)
     return detail(f, user, now, ctx)
@@ -889,6 +1040,7 @@ async def taxi_stop(flight_id: str, body: TaxiStopIn, user: dict = Depends(requi
         return detail(f, user, now, ctx)
     rebase(f, now)
     f["progress"]["hold"] = body.stop
+    pilot_notice.tell(f, user, ctx.responsible(f), "taxi", "stop" if body.stop else "resume", now)
     await save(f, body.version)
     await log_event("roulage", "Roulage arrêté" if body.stop else "Roulage repris", user, f,
                     f"{PHASES[f['phase']]} — {'arrêt sur place' if body.stop else 'reprise du trajet'}")
@@ -916,6 +1068,7 @@ async def set_runways(flight_id: str, body: RunwaysIn, user: dict = Depends(requ
     notes = apply_runway_change(f, dep_rwy, body.arr_rwy, now)
     if not notes:
         return detail(f, user, now, ctx)
+    pilot_notice.tell(f, user, ctx.responsible(f), "runway", "runway", now, notes=notes)
     await save(f, body.version)
     if by_pilot:
         await log_event("strip", "Piste d'arrivée modifiée par le pilote (vol non contrôlé)", user, f, " · ".join(notes))
@@ -968,7 +1121,7 @@ async def add_note(flight_id: str, body: NoteIn, user: dict = Depends(require("f
 
 @router.post("/{flight_id}/here", response_model=FlightDetail)
 async def still_here(flight_id: str, user: dict = Depends(require("flight:act"))):
-    """« Je suis toujours là »: the pilot of a landed flight that does not move keeps it from being cancelled."""
+    """« Je suis toujours là »: the pilot of a flight that does not move (landed, or still at its departure) keeps it from being cancelled."""
     f = await load_flight(flight_id)
     if f["pilot_id"] != user["id"]:
         raise HTTPException(403, "Seul le pilote de ce vol peut le faire.")

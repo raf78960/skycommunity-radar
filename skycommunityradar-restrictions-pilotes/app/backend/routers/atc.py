@@ -5,13 +5,14 @@ import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from pydantic import BaseModel, Field
 
-from lib import airspace, atc_levels, early_close
+from lib import airspace, atc_levels, ceilings, early_close
 from lib.auth import is_atc_lead, is_creator, require, require_any
 from lib.discord_roles import access_of
 from lib.bot import handled, notify
@@ -20,12 +21,12 @@ from lib.control import AIRPORT_ORDER, ONLINE_S, airport_coords, fir_contains, o
 from lib.db import db, world
 from lib.engine import ACTIVE, aware, utcnow
 from lib.events import log_event
-from lib.handover import accept_handover, close_positions, handover_out, handover_rank, preset_frequency, remember_frequency, tracon_id_for
+from lib.handover import accept_handover, close_positions, handover_out, handover_rank, original_frequency, preset_frequency, remember_frequency, tracon_id_for
 from lib import discord_bot_client
 from lib.frequency_lock import LockRefused, set_lock
 from lib.once import once
-from models.schemas import AirspaceResponse, AtcPosition, AtcPositionIn, FrequencyInfo, Handover, Preopening, PreopeningIn, PreopeningStaff
-from routers.airports import ref_lookup
+from models.schemas import FREQ_PATTERN, AirspaceResponse, AtcPosition, AtcPositionIn, FrequencyInfo, Handover, Preopening, PreopeningIn, PreopeningStaff
+from routers.airports import find_airports, ref_lookup
 
 router = APIRouter(tags=["atc"])
 log = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ POS_FR = {"APP": "Approche", "TWR": "Tour", "GND": "Sol", "CTR": "Centre"}
 
 
 def _out(d: dict) -> AtcPosition:
-    return AtcPosition(**{k: d.get(k) for k in AtcPosition.model_fields if k not in ("opened_at", "last_seen", "training", "locked")}, locked=bool(d.get("locked")),
+    return AtcPosition(**{k: d.get(k) for k in AtcPosition.model_fields if k not in ("opened_at", "last_seen", "training", "locked", "ceiling_fl")}, locked=bool(d.get("locked")), ceiling_fl=ceilings.of(d),
                        opened_at=aware(d["opened_at"]), last_seen=aware(d["last_seen"]), training=bool(world()))
 
 
@@ -45,6 +46,7 @@ async def heartbeat(user: dict, now) -> None:
 
 async def _online(now) -> list[dict]:
     since = now - timedelta(seconds=ONLINE_S)
+    await ceilings.refresh()
     return await db.atc_positions.find({"last_seen": {"$gte": since}}, {"_id": 0}).to_list(500)
 
 
@@ -97,12 +99,159 @@ async def frequency(icao: str = Query(pattern=r"^[A-Za-z0-9]{3,4}$"),
                          open_positions=open_here, missing_before=missing)
 
 
+# ---------- frequency numbers, corrected by an administrator ----------
+
+class FrequencyFixIn(BaseModel):
+    frequency: str | None = Field(default=None, pattern=FREQ_PATTERN)  # None: back to the original number
+
+
+def _place(icao: str) -> tuple[str, tuple[str, ...]] | None:
+    """(name, positions) of an airport or of a centre."""
+    if ref := ref_lookup(icao) if len(icao) == 4 else None:
+        return ref[0], AIRPORT_ORDER
+    c = _center(icao)
+    return (c["properties"]["name"], ("CTR",)) if c else None
+
+
+@router.get("/atc/frequencies")
+async def list_frequencies(q: str = Query(default="", max_length=40), user: dict = Depends(require("admin:users"))):
+    """Search by code or name; without text, the places open now and those corrected by an administrator."""
+    fixes = {d["key"]: d async for d in db.frequency_fixes.find({}, {"_id": 0})}
+    online = {d["callsign"]: d["frequency"] for d in await _online(utcnow())}
+    q = q.strip().upper()
+    if q:
+        codes = [q] if 3 <= len(q) <= 4 and _place(q) else []
+        codes += [c["properties"]["id"] for c in airspace.features("fir") if len(q) >= 3 and not c["sub"] and len(c["properties"]["id"]) == 4
+                  and (c["properties"]["id"].startswith(q) or (len(q) >= 4 and q in c["properties"]["name"].upper()))][:4]
+        codes += find_airports(q, 10)
+    else:
+        codes = [k.rsplit("_", 1)[0] for k in (*online, *fixes)]
+    items = []
+    for icao in list(dict.fromkeys(codes))[:10 if q else 200]:
+        if not (place := _place(icao)):
+            continue
+        rows = []
+        for pos in place[1]:
+            key = f"{icao}_{pos}"
+            origin, source = await original_frequency(icao, pos)
+            fix = fixes.get(key)
+            rows.append({"position": pos, "frequency": fix["frequency"] if fix else origin, "original": origin, "source": "admin" if fix else source,
+                         "by": fix["by"] if fix else None, "open": online.get(key)})
+        items.append({"icao": icao, "name": place[0], "positions": rows})
+    return {"items": items}
+
+
+@router.put("/atc/frequencies/{icao}/{position}")
+async def save_frequency(icao: str, position: Literal["APP", "TWR", "GND", "CTR"], body: FrequencyFixIn, user: dict = Depends(require("admin:users"))):
+    """Used from the next opening on (an open position keeps its number, its Discord channels already carry it). What is
+    already announced with the old number follows: pre-openings and planning."""
+    icao = icao.upper()
+    place = _place(icao)
+    if not place or position not in place[1]:
+        raise HTTPException(404, f"Position {icao[:8]}_{position} inconnue.")
+    key = f"{icao}_{position}"
+    before = (await preset_frequency(icao, position))[0]
+    origin = (await original_frequency(icao, position))[0]
+    new = f"{float(body.frequency):.3f}" if body.frequency else None
+    if new is None or new == origin:
+        await db.frequency_fixes.delete_one({"key": key})
+    else:
+        await db.frequency_fixes.update_one({"key": key}, {"$set": {"key": key, "frequency": new, "by": user["display_name"], "at": utcnow()}}, upsert=True)
+    after = (await preset_frequency(icao, position))[0]
+    if after != before:
+        if after and before:
+            await db.preopenings.update_many({"callsign": key, "status": "prevue", "frequency": before}, {"$set": {"frequency": after}})
+            await db.planning.update_many({"callsign": key, "date": {"$gte": utcnow().strftime("%Y-%m-%d")}, "frequency": before}, {"$set": {"frequency": after}})
+        await log_event("atc", "Fréquence modifiée", user, None, f"{key} : {before or '—'} → {after or '—'}")
+    return {"frequency": after, "original": origin}
+
+
+# ---------- ceilings of the approaches (lib/ceilings) ----------
+
+class CeilingIn(BaseModel):
+    fl: int | None = Field(default=None, ge=ceilings.MIN_FL, le=ceilings.MAX_FL)  # None: back to the original figure
+
+
+@lru_cache(maxsize=1)
+def _approaches() -> list[dict]:
+    """Every approach zone of the world, with the airport codes it answers to."""
+    out = []
+    for f in airspace.features("tracon"):
+        p = f["properties"]
+        if p["name"].endswith("Information"):
+            continue
+        out.append({"id": p["id"], "name": p["name"], "codes": sorted({c.split("_")[0].split("-")[0].upper() for c in p["prefixes"]})})
+    return out
+
+
+@router.get("/atc/ceilings")
+async def list_ceilings(q: str = Query(default="", max_length=40), user: dict = Depends(require("admin:users"))):
+    """Search among the approaches; without text, the open ones and those corrected by an administrator."""
+    await ceilings.refresh(force=True)
+    own = {d["key"]: d async for d in db.app_ceilings.find({}, {"_id": 0})}
+    q = q.strip().upper()
+    rows: dict[str, dict] = {}
+
+    def add(key: str, tracon_id: str | None, icao: str | None, name: str) -> None:
+        d = own.get(key) or {}
+        rows.setdefault(key, {**ceilings.describe(tracon_id, icao), "icao": icao, "name": name, "open": False, "by": d.get("by"),
+                              "at": aware(d["at"]) if d.get("at") else None})
+    zones = {z["id"]: z for z in _approaches()}
+
+    def add_airport(icao: str) -> str | None:
+        ref = ref_lookup(icao) if len(icao) == 4 else None
+        if not ref:
+            return None
+        t = tracon_id_for(icao)
+        add(ceilings.key_of(t, icao), t, icao, zones[t]["name"] if t in zones else ref[0])
+        return ceilings.key_of(t, icao)
+    if q:
+        add_airport(q)
+        for z in zones.values():
+            if len(rows) >= 30:
+                break
+            if any(c.startswith(q) for c in z["codes"]) or z["id"].upper().startswith(q) or (len(q) >= 3 and q in z["name"].upper()):
+                add(z["id"], z["id"], z["codes"][0] if z["codes"] else z["id"], z["name"])
+    else:
+        for d in await _online(utcnow()):
+            if d["type"] == "APP" and (k := add_airport(d["airport"])):
+                rows[k]["open"] = True
+        for d in own.values():
+            z = zones.get(d["key"])
+            add(d["key"], d["key"] if z else None, d.get("icao") or d["key"], z["name"] if z else (ref_lookup(d["key"]) or [d["key"]])[0])
+    return {"default": ceilings.DEFAULT_FL, "attribution": ceilings.ATTRIBUTION, "min": ceilings.MIN_FL, "max": ceilings.MAX_FL, "items": list(rows.values())}
+
+
+@router.put("/atc/ceilings/{key}")
+async def save_ceiling(key: str, body: CeilingIn, user: dict = Depends(require("admin:users"))):
+    zone = next((z for z in _approaches() if z["id"] == key), None)
+    if not zone and not (len(key) == 4 and ref_lookup(key.upper())):
+        raise HTTPException(404, "Approche inconnue.")
+    tracon, icao = (key, zone["codes"][0] if zone["codes"] else key) if zone else (None, key.upper())
+    await ceilings.refresh(force=True)
+    k, before = ceilings.key_of(tracon, icao), ceilings.ceiling_fl(tracon, icao)
+    if body.fl is None or body.fl == ceilings.published(tracon, icao):
+        await db.app_ceilings.delete_one({"key": k})
+    else:
+        await db.app_ceilings.update_one({"key": k}, {"$set": {"key": k, "icao": icao, "fl": body.fl, "by": user["display_name"], "at": utcnow()}}, upsert=True)
+    await ceilings.refresh(force=True)
+    after = ceilings.ceiling_fl(tracon, icao)
+    if after != before:
+        await log_event("atc", "Plafond d'approche modifié", user, None, f"{icao} : FL {before} → FL {after}")
+    return ceilings.describe(tracon, icao)
+
+
 # ---------- levels of the controllers (lib/atc_levels) ----------
 
 class LevelsIn(BaseModel):
     confirme: int = Field(ge=0, le=1000)
     expert: int = Field(ge=0, le=5000)
-    rating: float = Field(ge=1, le=5)
+    sessions_confirme: int = Field(ge=0, le=1000)
+    sessions_expert: int = Field(ge=0, le=5000)
+    rating_confirme: float = Field(ge=1, le=5)
+    rating: float = Field(ge=1, le=5)  # Expert
+    drop_days: int = Field(ge=7, le=365)  # days without a session: one level down
+    drop_all_days: int = Field(ge=8, le=730)  # back to Débutant
     big: list[str] = Field(max_length=2000)
 
 
@@ -118,14 +267,14 @@ def _lead(user: dict) -> dict:
 
 async def _levels_page() -> dict:
     cfg = await atc_levels.settings()
-    return {**{k: cfg[k] for k in ("confirme", "expert", "rating", "by", "at")},
+    return {**{k: cfg[k] for k in (*atc_levels.DEFAULTS, "by", "at")},
             "big": [{"icao": i, "name": (ref_lookup(i) or [i])[0]} for i in sorted(cfg["big"])]}
 
 
 @router.get("/atc/levels/me")
 async def my_level(user: dict = Depends(require("flight:read"))):
     cfg = await atc_levels.settings()
-    return {**await atc_levels.level_of(user, cfg), "confirme": cfg["confirme"], "expert": cfg["expert"], "min_rating": cfg["rating"]}
+    return {**await atc_levels.level_of(user, cfg), **{k: cfg[k] for k in ("confirme", "expert")}, "min_rating": cfg["rating"]}
 
 
 @router.get("/atc/levels")
@@ -142,11 +291,17 @@ async def save_levels(body: LevelsIn, user: dict = Depends(require("flight:read"
         raise HTTPException(422, f"Aéroport {unknown[0][:8]} inconnu : utilisez son code OACI sur 4 lettres.")
     if body.expert <= body.confirme:
         raise HTTPException(422, "Le niveau Expert doit demander plus de vols que le niveau Confirmé.")
+    if body.sessions_expert < body.sessions_confirme or body.rating < body.rating_confirme:
+        raise HTTPException(422, "Le niveau Expert ne peut pas demander moins de sessions ou une note plus basse que le niveau Confirmé.")
+    if body.drop_all_days <= body.drop_days:
+        raise HTTPException(422, "Le retour au niveau Débutant doit arriver après la première baisse de niveau.")
     before = (await atc_levels.settings())["big"]
     await atc_levels.save({**body.model_dump(), "big": big}, user, utcnow())
     moved = [f"+{i}" for i in sorted(big - before)] + [f"−{i}" for i in sorted(before - big)]
     await log_event("activite", "Niveaux ATC modifiés", _lead_actor(user), None,
-                    f"Confirmé {body.confirme} vols · Expert {body.expert} vols et {body.rating}/5"
+                    f"Confirmé {body.confirme} vols, {body.sessions_confirme} sessions et {body.rating_confirme:g}/5"
+                    f" · Expert {body.expert} vols, {body.sessions_expert} sessions et {body.rating:g}/5"
+                    f" · baisse après {body.drop_days} j puis {body.drop_all_days} j sans session"
                     + (f" · grands aéroports {' '.join(moved[:20])}" if moved else ""), scope="atc")
     return await _levels_page()
 
@@ -171,7 +326,8 @@ async def open_position(body: AtcPositionIn, request: Request, user: dict = Depe
         return await _open_position(body, user)
 
 
-async def _open_position(body: AtcPositionIn, user: dict) -> AtcPosition:
+async def _open_position(body: AtcPositionIn, user: dict, auto: bool = False) -> AtcPosition:
+    """`auto`: opened by the site at the time of a pre-opening; its controller may not be there yet."""
     await ensure_not_flying(user)  # pilote en vol = pas de position ATC
     icao = body.icao.strip().upper()
     kind = "CTR" if body.kind == "center" else body.position
@@ -190,6 +346,8 @@ async def _open_position(body: AtcPositionIn, user: dict) -> AtcPosition:
         )
     cs = f"{icao}_{kind}"
     taken = next((d for d in online if d["callsign"] == cs), None)
+    if not taken:  # just after a restart: its controller is coming back (lib/handover, RESTART_S)
+        taken = await db.atc_positions.find_one({"callsign": cs, "user_id": {"$ne": user["id"]}}, {"_id": 0})
     if taken:
         if taken["user_id"] == user["id"]:
             raise HTTPException(409, f"Vous avez déjà ouvert {cs}.")
@@ -256,10 +414,13 @@ async def _open_position(body: AtcPositionIn, user: dict) -> AtcPosition:
             doc["discord_freq_id"] = bot_freq["id"]
 
     doc |= await early_close.resume(user["id"], cs, now)
+    if auto:
+        doc["auto"] = True
     await db.atc_positions.insert_one(dict(doc))
-    await db.users.update_one({"id": user["id"]}, {"$set": {"atc_last_active": now}})
+    if not auto:
+        await db.users.update_one({"id": user["id"]}, {"$set": {"atc_last_active": now}})
     await db.atc_handovers.delete_many({"callsign": cs})  # reopened: nothing to take over any more
-    await log_event("atc", "Ouverture de position ATC", user, None, f"{cs} {freq}")
+    await log_event("atc", "Ouverture automatique de position ATC (pré-ouverture)" if auto else "Ouverture de position ATC", user, None, f"{cs} {freq}")
     # the controller's own pre-opening of this position is now done
     async for p in db.preopenings.find({"user_id": user["id"], "callsign": cs, "status": "prevue",
                                         "start_at": {"$lte": now + timedelta(minutes=30)}}, {"_id": 0}):
@@ -401,7 +562,10 @@ async def list_preopenings(user: dict = Depends(require("flight:read"))):
 async def create_preopening(body: PreopeningIn, user: dict = Depends(require("atc:position"))):
     now = utcnow()
     start = aware(body.start_at).astimezone(timezone.utc).replace(second=0, microsecond=0)
-    if start < now + PREOPEN_MIN - timedelta(seconds=30):
+    if is_creator(user):  # the Créateur tests with a few minutes' notice (the present minute is still accepted)
+        if start < now.replace(second=0, microsecond=0):
+            raise HTTPException(422, "Cette heure est déjà passée : choisissez une heure plus tardive.")
+    elif start < now + PREOPEN_MIN - timedelta(seconds=30):
         raise HTTPException(422, "Une pré-ouverture s'annonce au moins 1 heure à l'avance : choisissez une heure plus tardive.")
     if start > now + PREOPEN_MAX:
         raise HTTPException(422, "Une pré-ouverture s'annonce 14 jours à l'avance au maximum.")
@@ -630,6 +794,43 @@ async def cancel_preopening(pre_id: str, body: CancelReasonIn, user: dict = Depe
     return _pre_out({**d, "status": "annulee"}, user)
 
 
+AUTO_LATE = timedelta(minutes=30)  # the position stays reserved for that long: the opening is tried again until then
+AUTO_RETRY_S = 20.0
+_tried: dict[str, datetime] = {}
+
+
+async def open_preopened() -> None:
+    """At its time, a pre-opening opens by itself, exactly like a click on « Ouvrir » (radar, and channels and announcement on
+    Discord). Not possible yet (position above still closed, controller in flight…): tried again, the reason is shown.
+    Waiting for the answer to a cancellation request: not opened. Real network only."""
+    now = utcnow()
+    docs = await db.preopenings.find({"status": "prevue", "cancel_request": None,
+                                      "start_at": {"$lte": now, "$gte": now - AUTO_LATE}}, {"_id": 0}).to_list(100)
+    for k in [k for k, t in _tried.items() if now - t > AUTO_LATE * 2]:
+        del _tried[k]
+    # APP before TWR before GND: the mandatory order
+    for p in sorted(docs, key=lambda d: (AIRPORT_ORDER.index(d["type"]) if d["type"] in AIRPORT_ORDER else 9, d["start_at"])):
+        if p["id"] in _tried and (now - _tried[p["id"]]).total_seconds() < AUTO_RETRY_S:
+            continue
+        _tried[p["id"]] = now
+        user = await db.users.find_one({"id": p["user_id"]}, {"_id": 0, "password_hash": 0})
+        if not user or user.get("disabled") or not access_of(user)["atc"]:
+            continue
+        user["role"] = "atc"
+        cs = p["callsign"]
+        try:
+            with once("Cette fréquence est en train d'être ouverte : patientez quelques secondes.", f"atc:{user['id']}", f"cs:{cs}"):
+                await _open_position(AtcPositionIn(kind="center" if p["type"] == "CTR" else "airport", icao=p["icao"],
+                                                   position=None if p["type"] == "CTR" else p["type"],
+                                                   frequency=p.get("frequency"), languages=p.get("languages")), user, auto=True)
+        except HTTPException as e:
+            if e.detail != p.get("auto_error"):
+                await db.preopenings.update_one({"id": p["id"], "status": "prevue"}, {"$set": {"auto_error": e.detail}})
+                await log_event("atc", "Pré-ouverture : ouverture automatique impossible pour l'instant", user, None, f"{cs} — {e.detail}", scope="atc")
+        except Exception:  # the next ones still open
+            log.exception("pre-opening %s", cs)
+
+
 async def expire_preopenings() -> None:
     """A pre-opening not opened within 1 h of its time is recorded as missed."""
     async for p in db.preopenings.find({"status": "prevue", "start_at": {"$lt": utcnow() - timedelta(hours=1)}}, {"_id": 0}):
@@ -654,7 +855,7 @@ async def _close_mine(docs: list[dict], user: dict, warned: bool) -> None:
         raise HTTPException(409, "Cette fréquence n'a pas atteint son temps minimum d'ouverture.")
     await close_positions(docs, "fermeture", user)
     for d, e in short:
-        await early_close.report(d, e, user)
+        await early_close.report(d["id"], e, user)
 
 
 @router.delete("/atc/positions/me")
@@ -760,6 +961,23 @@ async def close_one_training_position(callsign: str, user: dict = Depends(requir
     return {"ok": True}
 
 
+@router.post("/atc/alive")
+async def alive(user: dict = Depends(require("flight:read"))) -> dict:
+    """Sign of life of a controller, sent by every page of the site, even hidden behind the simulator or in another tab.
+    `lost`: their frequency closed because these signs stopped, until they open one again (`before`: when to, to avoid an
+    automatic report, lib/early_close)."""
+    if world():  # training positions have no connection to watch
+        return {"open": [], "auto": [], "lost": None}
+    now = utcnow()
+    await heartbeat(user, now)
+    docs = await db.atc_positions.find({"user_id": user["id"]}, {"_id": 0, "id": 1, "callsign": 1, "auto": 1}).to_list(10)
+    old = None if docs else user.get("atc_lost")
+    if old and now - aware(old["at"]) > timedelta(hours=12):
+        old = None
+    return {"open": [d["callsign"] for d in docs], "auto": [{"id": d["id"], "callsign": d["callsign"]} for d in docs if d.get("auto")], "lost": {"callsign": old["callsign"], "at": aware(old["at"]), "reported": bool(old.get("reported")),
+                                                                 "before": aware(old["at"]) + early_close.BACK_WITHIN if old.get("early") else None} if old else None}
+
+
 @router.get("/atc/handovers/me", response_model=list[Handover])
 async def my_handovers(user: dict = Depends(require("atc:position"))):
     docs = await db.atc_handovers.find({"to_user_id": user["id"]}, {"_id": 0}).sort("created_at", 1).to_list(10)
@@ -783,4 +1001,4 @@ async def airspaces(kind: str = Query(pattern="^(fir|tracon)$"),
                     bbox: str = Query(pattern=r"^-?\d+(\.\d+)?(,-?\d+(\.\d+)?){3}$"),
                     user: dict = Depends(require("flight:read"))):
     s, w, n, e = (float(x) for x in bbox.split(","))
-    return AirspaceResponse(attribution=airspace.ATTRIBUTION, features=airspace.in_bbox(kind, s, w, n, e))
+    return AirspaceResponse(attribution=f"{airspace.ATTRIBUTION} · {ceilings.ATTRIBUTION}", features=airspace.in_bbox(kind, s, w, n, e))

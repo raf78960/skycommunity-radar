@@ -192,13 +192,31 @@ def arrival_taxi_open(f: dict) -> bool:
 ABANDON_S = 20 * 60  # landed, then nothing: the pilot has left
 
 
+DEPARTURE_ABANDON_S = 60 * 60  # not taken off yet, then nothing: longer, preparing the aircraft in the simulator takes time
+
+
+def waiting_departure(f: dict) -> bool:
+    """Still at its departure airport and not moving: at the stand, stopped while taxiing, at the holding point, lined up,
+    or back at the stand after an interrupted departure."""
+    if f["phase"] == "parking":
+        return bool(f.get("returned_to_stand"))
+    phase = f.get("prev_phase") if f["phase"] == "suspendu" else f["phase"]
+    return phase in ("preparation", "repoussage", "point_attente") or (
+        phase in ("roulage", "alignement", "retour_parking") and not is_moving(f))
+
+
 def abandon_at(f: dict) -> datetime | None:
-    """When a flight that landed and does not move any more will be cancelled; None when it does not apply. Any action on
-    the flight, by its pilot or its controller, starts the 20 minutes again. At the stand the flight is not concerned."""
-    if f["phase"] != "atterrissage" and not (f["phase"] == "roulage_arrivee" and not is_moving(f)):
+    """When a flight nobody takes care of any more will be cancelled; None when it does not apply: 20 minutes without
+    moving once landed, 1 hour at the departure. Any action on the flight, by its pilot or its controller, starts the time
+    again. A flight at its arrival stand is not concerned."""
+    if waiting_departure(f):
+        delay = DEPARTURE_ABANDON_S
+    elif f["phase"] == "atterrissage" or (f["phase"] == "roulage_arrivee" and not is_moving(f)):
+        delay = ABANDON_S
+    else:
         return None
     last = [aware(t) for t in (f.get("updated_at"), f.get("alive_at")) if t]
-    return max(last) + timedelta(seconds=ABANDON_S) if last else None
+    return max(last) + timedelta(seconds=delay) if last else None
 
 
 def is_moving(f: dict) -> bool:
@@ -537,6 +555,8 @@ def enter_phase(f: dict, to: str, now: datetime) -> None:
     f["phase"] = to
     if to != "alignement":
         f["takeoff_cleared"] = False
+        if to != "suspendu":
+            f["runway_plan"] = None  # an instruction for this line-up only
     # block times for the leaderboard (server clock only, never user input)
     if to in ("repoussage", "roulage") and not f.get("block_off_at"):
         f["block_off_at"] = now
@@ -701,11 +721,38 @@ def direct_to(f: dict, target: int, now: datetime) -> str:
         cum_nm += haversine_nm(new[i - 1]["lat"], new[i - 1]["lon"], new[i]["lat"], new[i]["lon"])
         cum_s += max(1.0, durations[i - 1])
         new[i]["cum_nm"], new[i]["cum_s"] = round(cum_nm, 3), round(cum_s, 1)
+    _keep_markers(new, passed + 1, route, passed, target, pos["distance_nm"])
     f["route"] = new
     f["manual_position"] = None
     set_track(f, "air", new[passed + 1]["cum_nm"], now)
     f["last_wp_index"] = passed + 1
     return route[target]["ident"]
+
+
+def _keep_markers(new: list[dict], at: int, old: list[dict], passed: int, target: int, here_nm: float) -> None:
+    """A direct leaves out the points up to `target`. The TOC / TOD among them are put back on the direct leg: without
+    them the aircraft started its descent as soon as the direct was given. The climb left to fly keeps its length, and
+    the TOD its distance to the point joined (at once when the direct is shorter than the descent)."""
+    a, b = new[at], new[at + 1]
+    leg = b["cum_nm"] - a["cum_nm"]
+    skipped = {w["ident"]: w for w in old[passed + 1:target] if w.get("ident") in PROFILE_MARKERS}
+    if leg < 1.0 or not skipped:
+        return
+    spots = {}
+    if "TOC" in skipped:
+        spots["TOC"] = skipped["TOC"]["cum_nm"] - here_nm
+    if "TOD" in skipped:
+        spots["TOD"] = leg - (old[target]["cum_nm"] - skipped["TOD"]["cum_nm"])
+    if "TOC" in spots and not 0.2 < spots["TOC"] < leg - 0.4:
+        spots.pop("TOC")  # still climbing at the point joined
+    if "TOD" in spots:
+        spots["TOD"] = min(leg - 0.2, max(spots["TOD"], spots.get("TOC", 0.0) + 0.2))
+    extra = []
+    for ident, nm in sorted(spots.items(), key=lambda x: x[1]):
+        k = nm / leg
+        extra.append({**skipped[ident], "lat": a["lat"] + (b["lat"] - a["lat"]) * k, "lon": a["lon"] + (b["lon"] - a["lon"]) * k,
+                      "cum_nm": round(a["cum_nm"] + nm, 3), "cum_s": round(a["cum_s"] + (b["cum_s"] - a["cum_s"]) * k, 1)})
+    new[at + 1:at + 1] = extra
 
 
 def snap_distance(f: dict, lat: float, lon: float) -> float:
@@ -775,6 +822,43 @@ def _reprofile(route: list[dict]) -> None:
         for k in range(start, tod):
             if route[k].get("kind") not in ("apt", "rwy"):
                 route[k]["alt_ft"] = max(float(route[k].get("alt_ft") or 0), lvl)
+
+
+def clean_profile(route: list[dict]) -> None:
+    """Altitudes of a freshly imported plan. SimBrief sometimes gives a fix before the TOD a lower altitude than the
+    cruise (« ANU 23000 » between two points at 35000, TOD 170 NM further): the aircraft went down on the radar long
+    before its TOD. Climb: never down again; cruise: the level is kept until the TOD, except a real step down (level
+    already held by the fix before the TOD); descent: never up again. A fix without altitude takes the one of its neighbours."""
+    idx = [k for k, w in enumerate(route) if w.get("kind") not in ("apt", "rwy")]
+    if not idx:
+        return
+    known = [k for k in idx if route[k].get("alt_ft")]
+    for k in idx:
+        if not route[k].get("alt_ft") and known:
+            lo, hi = max((q for q in known if q < k), default=None), min((q for q in known if q > k), default=None)
+            if lo is None or hi is None:
+                route[k]["alt_ft"] = route[hi if lo is None else lo]["alt_ft"]
+            else:
+                n0, n1 = route[lo]["cum_nm"], route[hi]["cum_nm"]
+                t = (route[k]["cum_nm"] - n0) / max(0.1, n1 - n0)
+                route[k]["alt_ft"] = round(route[lo]["alt_ft"] + (route[hi]["alt_ft"] - route[lo]["alt_ft"]) * t)
+    tod = next((k for k in idx if route[k].get("ident") == "TOD"), None)
+    if tod is None or not route[tod].get("alt_ft"):
+        return
+    before = [k for k in idx if k < tod]
+    alt = lambda k: float(route[k].get("alt_ft") or 0)
+    # real step down: the lower level is held up to the TOD by at least one fix before it, and never left again
+    held = [k for k in before if abs(alt(k) - alt(tod)) <= 100]
+    step = next((k for k in held if all(abs(alt(q) - alt(tod)) <= 100 for q in before if q >= k)), tod)
+    level = 0.0
+    for k in [q for q in [*before, tod] if q < step or step == tod]:
+        level = max(level, alt(k))
+        route[k]["alt_ft"] = round(level)
+    level = alt(tod)
+    for k in idx:
+        if k > tod:
+            level = min(level, alt(k))
+            route[k]["alt_ft"] = round(level)
 
 
 def build_lineup(f: dict) -> None:
@@ -1323,7 +1407,7 @@ def pilot_action_block(f: dict, action: str, now: datetime) -> str | None:
 
 # --- Controlled flight: the pilot confirms the steps, the controller gives the instructions --------------------------
 # The controller may confirm a step for a pilot who does not react, CONTROLLER_WAIT_S after the step became possible.
-CONTROLLER_WAIT_S = 120.0
+CONTROLLER_WAIT_S = 60.0
 PILOT_CONFIRMS = ("repoussage", "roulage", "point_attente", "alignement", "remonter_piste", "decollage", "approche",
                   "atterrissage", "roulage_arrivee", "retour_poste", "repartir", "parking", "terminer")
 PILOT_DECIDES = ("go_around", "interrompre_decollage", "retour_parking")  # safety: the pilot or the controller, at once
@@ -1334,12 +1418,30 @@ def pilot_may(f: dict, code: str) -> bool:
     return code in PILOT_CONFIRMS + PILOT_DECIDES or (code == "annuler" and f["phase"] == "parking" and bool(f.get("returned_to_stand")))
 
 
+RUNWAY_STEPS = ("alignement", "remonter_piste", "decollage")
+
+
+def runway_step(f: dict) -> str | None:
+    """Controlled flight at the holding point or lined up: the step its controller chose (`runway_plan`: backtrack the
+    runway or not, hold there or take off). None as long as nothing is given."""
+    plan = f.get("runway_plan")
+    if not plan:
+        return None
+    if plan["takeoff"]:
+        return "decollage"
+    if f["phase"] != "point_attente":
+        return None  # lined up: only the take-off is left
+    return "remonter_piste" if plan["backtrack"] else "alignement"
+
+
 def confirm_block(f: dict, code: str, now: datetime) -> str | None:
     """Controlled flight: what is still missing before the pilot can confirm this step, or None."""
     if code == "repoussage" and not f.get("push_plan"):
         return "Repoussage pas encore donné : le contrôleur doit d'abord choisir la direction."
     if code == "decollage" and f.get("takeoff_cleared"):
         return "Décollage déjà confirmé : l'avion s'aligne puis décolle tout seul."
+    if code in RUNWAY_STEPS and f["phase"] in ("point_attente", "alignement") and code != runway_step(f):
+        return "Pas encore autorisé : le contrôleur doit d'abord choisir."
     return taxi_block(f, ACTIONS[code]["to"], True) or pilot_action_block(f, code, now)
 
 
@@ -1403,6 +1505,24 @@ def resume_point(f: dict, now: datetime) -> int | None:
              and w.get("kind") not in ("apt", "rwy") and w.get("ident") not in ("TOC", "TOD")]
     # not the point abeam: the aircraft would have to turn sharply
     return next((i for i in ahead if f["route"][i]["cum_nm"] > d + min(off / 2, 10.0)), ahead[-1] if ahead else None)
+
+
+def direct_limit(f: dict, now: datetime) -> int | None:
+    """A controller never gives a direct that skips the TOD: last route point allowed while the TOD is still ahead (None:
+    no limit). With no fix left before the TOD, the first one after it stays possible: nothing is skipped, and the TOD
+    stays on that leg (_keep_markers)."""
+    route, mp = f["route"], f.get("manual_position")
+    d = snap_distance(f, mp["lat"], mp["lon"]) if mp and f["progress"].get("track") == "air" else compute_position(f, now)["distance_nm"]
+    tod = next((i for i, w in enumerate(route) if w.get("ident") == "TOD"), None)
+    if tod is None or route[tod]["cum_nm"] <= d:
+        return None
+    ahead = [i for i, w in enumerate(route) if 0 < i < len(route) - 1 and w["cum_nm"] > d + 0.05 and not w.get("hidden")
+             and w.get("kind") not in ("apt", "rwy") and w.get("ident") not in PROFILE_MARKERS]
+    before = [i for i in ahead if i < tod]
+    last = before[-1] if before else ahead[0] if ahead else None
+    if last is not None and (back := resume_point(f, now)) is not None:
+        last = max(last, back)  # placed by hand abeam of the last fix: the next one, chosen by the radar
+    return last
 
 
 def threshold_nm(f: dict) -> float:

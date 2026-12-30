@@ -11,7 +11,7 @@ import { errMsg } from "@/lib/hooks";
 import type { AtcPosition, AtcPositionIn, FrequencyInfo, Preopening, User } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-import { labels, locale, tr } from "@/lib/i18n";
+import { labels, locale, tr, trServer } from "@/lib/i18n";
 export const useAtcPositions = () =>
   useQuery<AtcPosition[]>({ queryKey: ["atc-positions"], queryFn: () => apiGet<AtcPosition[]>("/atc/positions"), refetchInterval: 10_000 });
 
@@ -90,7 +90,7 @@ function useDebounced<T>(value: T, ms = 350): T {
 }
 
 /** Opening form: option 1 = a position on an airport (APP → TWR → GND), option 2 = a centre (CTR). */
-export function OpenForm({ onDone, training = false }: { onDone: () => void; training?: boolean }) {
+export function OpenForm({ onDone, training = false, creator = false }: { onDone: () => void; training?: boolean; creator?: boolean }) {
   const [kind, setKind] = useState<"airport" | "center">("airport");
   const [icao, setIcao] = useState("");
   const [position, setPosition] = useState<"APP" | "TWR" | "GND">("APP");
@@ -139,7 +139,7 @@ export function OpenForm({ onDone, training = false }: { onDone: () => void; tra
   const levelBlock = training ? null : info.data?.level_block; // for a pre-opening the server also looks at who announced the approach
   const freqOk = training ? !freq || FREQ_RE.test(freq) : FREQ_RE.test(freq); // fictif : fréquence facultative
   const startIso = `${start.date}T${start.time}:00Z`;
-  const tooSoon = later && (Number.isNaN(Date.parse(startIso)) || Date.parse(startIso) < Date.now() + 60 * 60_000);
+  const tooSoon = later && (Number.isNaN(Date.parse(startIso)) || Date.parse(startIso) < Date.now() + (creator ? -1 : 60) * 60_000); // the Créateur may test at once
   // a tower or a ground is only announced under somebody: open, pre-opened or on the planning at that time (server rule)
   const above = useQuery<NonNullable<Preopening["staff"]>>({
     queryKey: ["atc-preopenings", "above", code, pos, startIso],
@@ -199,6 +199,7 @@ export function OpenForm({ onDone, training = false }: { onDone: () => void; tra
       {later && (
         <div className="space-y-1.5 rounded border border-border/70 bg-card/60 p-2 text-xs" data-testid="atc-preopen-time">
           <p className="text-muted-foreground">{tr("Annoncez à l'avance l'ouverture d'une position (au moins")}{" "}<b className="text-foreground">{tr("1 heure avant")}</b>{tr(", une seule à la fois). L'annonce est publiée sur le radar et sur le Discord.")}</p>
+          <p className="font-semibold text-foreground">{tr("À l'heure prévue, la fréquence s'ouvre toute seule. Soyez sur SkyRadar : sans vous, elle se ferme après 10 minutes.")}</p>
           <div className="flex flex-wrap items-center gap-2">
             <input type="date" value={start.date} onChange={(e) => setStart({ ...start, date: e.target.value })}
               className="rounded border border-border bg-background px-1.5 py-1 font-mono" data-testid="atc-preopen-date" />
@@ -206,7 +207,8 @@ export function OpenForm({ onDone, training = false }: { onDone: () => void; tra
               className="rounded border border-border bg-background px-1.5 py-1 font-mono" data-testid="atc-preopen-hour" />
             <span className="text-muted-foreground">{tr("UTC")}</span>
           </div>
-          {tooSoon && <p className="text-amber-300" data-testid="atc-preopen-too-soon">{tr("L'heure doit être au moins 1 heure plus tard que maintenant.")}</p>}
+          {creator && <p className="text-muted-foreground" data-testid="atc-preopen-creator">{tr("Créateur : pas de délai minimum, pour vos essais.")}</p>}
+          {tooSoon && <p className="text-amber-300" data-testid="atc-preopen-too-soon">{creator ? tr("Cette heure est déjà passée : choisissez une heure plus tardive.") : tr("L'heure doit être au moins 1 heure plus tard que maintenant.")}</p>}
         </div>
       )}
 
@@ -295,6 +297,8 @@ export function OpenForm({ onDone, training = false }: { onDone: () => void; tra
           <p className="text-[10px] text-muted-foreground">
             {training
               ? tr("Position fictive : elle ne sera pas créée sur Discord ni annoncée.")
+              : info.data.source === "admin"
+              ? tr("Fréquence fixée par un administrateur.")
               : info.data.source === "ourairports"
               ? tr("Fréquence préenregistrée (OurAirports).")
               : info.data.source === "communaute"
@@ -320,7 +324,7 @@ export function OpenForm({ onDone, training = false }: { onDone: () => void; tra
         </ul>
       )}
       {!training && (
-        <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="atc-minimum">{tr("Temps minimum d'ouverture : {0}, ou {1} dès qu'il y a du trafic.", [duration(30), duration(60)])}</p>
+        <p className="text-[11px] leading-relaxed text-muted-foreground" data-testid="atc-minimum">{tr("Temps minimum d'ouverture : {0}, ou {1} dès qu'il y a du trafic.", [duration(30), duration(60)])}{" "}{tr("Si elle est fermée pour inactivité avant, vous avez 15 minutes pour la rouvrir.")}</p>
       )}
       <Button
         className="w-full"
@@ -401,6 +405,9 @@ export function PreopeningItem({ p, user, showReason = false }: { p: Preopening;
         <span className="font-mono text-base font-bold leading-none text-amber-200">{p.frequency}</span>
         <span className={cn("rounded-md px-2 py-1 text-[11px] font-semibold", soon.now ? "bg-emerald-500/15 text-emerald-300" : "bg-secondary text-muted-foreground")} data-testid={`atc-preopening-soon-${p.callsign}`}>{soon.text}</span>
       </div>
+      {p.auto_error && (
+        <p className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-amber-100" data-testid={`atc-preopening-error-${p.callsign}`}>{tr("Pas encore ouverte :")} {trServer(p.auto_error)}</p>
+      )}
       {!!p.staff?.length && (
         <div className="grid grid-cols-3 gap-1.5" data-testid={`atc-preopening-staff-${p.callsign}`}>
           {p.staff.map((s) => {
@@ -634,7 +641,7 @@ export default function AtcPositionPanel({ user, canOpen: allowed = true, traini
       {canOpen && mine.length > 1 && (
         <Button size="xs" variant="outline" onClick={() => void mayClose().then((ok) => ok && close.mutate({}))} disabled={close.isPending || check.isPending} data-testid="atc-close-position">{tr("Fermer toutes mes positions")}</Button>
       )}
-      {canOpen && <OpenForm training={training} onDone={done} />}
+      {canOpen && <OpenForm training={training} creator={user.access.creator} onDone={done} />}
       {early && (
         <EarlyCloseDialog e={early.e} busy={close.isPending} onStay={() => setEarly(null)}
           onClose={() => close.mutate({ cs: early.cs, warned: true }, { onSettled: () => setEarly(null) })} />
